@@ -57,6 +57,90 @@
                 </StackPanel>
             </Border>
 
+            <!-- Скорость API-режима -->
+            <Border Style="{StaticResource Card}">
+                <StackPanel>
+                    <TextBlock Style="{StaticResource HeaderText}" Text="⚡ Скорость API-режима" Margin="0,0,0,4"/>
+                    <TextBlock Style="{StaticResource MutedText}" TextWrapping="Wrap" Margin="0,0,0,12"
+                               Text="Сервис заявляет до 100 запросов/с, но стабильный профиль использует до 20 запросов/с. При перегрузке, PHP-ошибках и зависаниях бот сам снизит темп, сверит результат и доздаст только подтверждённо отсутствующие проекты."/>
+
+                    <TextBlock Style="{StaticResource MutedText}" Text="Параллельных запросов"/>
+                    <Slider Minimum="1" Maximum="50"
+                            Value="{Binding ApiParallel}"
+                            TickFrequency="1" IsSnapToTickEnabled="True"
+                            TickPlacement="BottomRight"
+                            Margin="0,4,0,2"/>
+                    <TextBlock Text="{Binding ApiParallelText}"
+                               Foreground="{DynamicResource AccentBrush}"
+                               FontWeight="SemiBold" Margin="0,0,0,12"/>
+
+                    <ui:ToggleSwitch Content="Продолжать прерванный прогон"
+                                     IsChecked="{Binding ApiResume}"/>
+                    <TextBlock Style="{StaticResource MutedText}" TextWrapping="Wrap" Margin="0,4,0,0"
+                               Text="Если прогон оборвался (Стоп, сбой, выключили комп) — при следующем запуске бот спросит, продолжить ли с места остановки. Уже созданные проекты повторно создаваться не будут."/>
+                </StackPanel>
+            </Border>
+
+            <!-- Скорость визуального режима -->
+            <Border Style="{StaticResource Card}">
+                <StackPanel>
+                    <TextBlock Style="{StaticResource HeaderText}" Text="🌐 Скорость визуального режима" Margin="0,0,0,4"/>
+                    <TextBlock Style="{StaticResource MutedText}" TextWrapping="Wrap" Margin="0,0,0,12"
+                               Text="Режим с открытым Chrome раньше ждал вслепую по 15 секунд на проект. Теперь может ждать появления полей и галок — и укладываться в 3–4 секунды."/>
+
+                    <ComboBox ItemsSource="{Binding SeleniumSpeeds}"
+                              SelectedItem="{Binding SelectedSeleniumSpeed}"
+                              DisplayMemberPath="Display"/>
+                    <TextBlock Text="{Binding SeleniumSpeedHint}" TextWrapping="Wrap"
+                               Style="{StaticResource MutedText}" Margin="0,8,0,0"/>
+
+                    <TextBlock Style="{StaticResource MutedText}" Text="Одновременных окон Chrome" Margin="0,14,0,0"/>
+                    <Slider Minimum="1" Maximum="4" Value="{Binding SeleniumParallel}"
+                            TickFrequency="1" IsSnapToTickEnabled="True" TickPlacement="BottomRight"/>
+                    <TextBlock Text="{Binding SeleniumParallelHint}" TextWrapping="Wrap"
+                               Foreground="{DynamicResource AccentBrush}" FontWeight="SemiBold" Margin="0,4,0,0"/>
+                </StackPanel>
+            </Border>
+
+            <!-- Самопроверка -->
+            <Border Style="{StaticResource Card}">
+                <StackPanel>
+                    <TextBlock Style="{StaticResource HeaderText}" Text="🧪 Самопроверка" Margin="0,0,0,4"/>
+                    <TextBlock Style="{StaticResource MutedText}" TextWrapping="Wrap" Margin="0,0,0,12"
+                               Text="Прогоняет бота против поддельного сервиса, который специально таймаутит, отдаёт ошибки и «ложится». Проверяет, что ничего не потеряно и не засчитано лишнего. Боевой prostats при этом НЕ трогается — ни одного реального запроса, ни одного созданного проекта."/>
+
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="8"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <ui:Button Grid.Column="0" Content="🧪 Проверить живучесть"
+                                   Appearance="Primary"
+                                   Command="{Binding RunSelfTestCommand}"
+                                   IsEnabled="{Binding IsSelfTesting, Converter={StaticResource InverseBool}}"
+                                   HorizontalAlignment="Stretch" Padding="10,8"/>
+                        <ui:Button Grid.Column="2" Content="⏱ Замер скорости API"
+                                   Command="{Binding RunSpeedTestCommand}"
+                                   IsEnabled="{Binding IsSelfTesting, Converter={StaticResource InverseBool}}"
+                                   HorizontalAlignment="Stretch" Padding="10,8"/>
+                    </Grid>
+
+                    <ui:Button Content="🌐 Замер визуального режима"
+                               Command="{Binding RunSeleniumTestCommand}"
+                               IsEnabled="{Binding IsSelfTesting, Converter={StaticResource InverseBool}}"
+                               HorizontalAlignment="Stretch" Padding="10,8" Margin="0,8,0,0"/>
+
+                    <TextBlock Style="{StaticResource MutedText}" TextWrapping="Wrap" Margin="0,8,0,0"
+                               Text="Каждая проверка занимает около минуты. Ход дела видно в логе на вкладке «Главная», итог покажется окном."
+                               Visibility="{Binding IsSelfTesting, Converter={StaticResource BoolToVisInverse}}"/>
+                    <TextBlock TextWrapping="Wrap" Margin="0,8,0,0"
+                               Foreground="{DynamicResource AccentBrush}" FontWeight="SemiBold"
+                               Text="⏳ Идёт проверка — смотри лог на вкладке «Главная»..."
+                               Visibility="{Binding IsSelfTesting, Converter={StaticResource BoolToVis}}"/>
+                </StackPanel>
+            </Border>
+
         </StackPanel>
     </ScrollViewer>
 </UserControl>

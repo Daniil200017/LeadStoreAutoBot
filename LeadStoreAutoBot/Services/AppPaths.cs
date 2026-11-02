@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 
 namespace LeadStoreAutoBot.Services;
@@ -30,5 +30,9 @@ public static class AppPaths
     public static string LogPath     => Path.Combine(BaseDirectory, "bot_log.txt");
 
     public static string OperatorsDetectPath => Path.Combine(BaseDirectory, "operators_detected.txt");
+    /// <summary>Журнал текущего/прерванного прогона API-режима (JSONL).</summary>
+    public static string RunJournalPath      => Path.Combine(BaseDirectory, "bot_run_journal.jsonl");
     public static string UpdateMarkerPath    => Path.Combine(BaseDirectory, ".update_done");
+    /// <summary>Версии, обновление до которых оказалось битым — их больше не качаем.</summary>
+    public static string UpdateBlockedPath   => Path.Combine(BaseDirectory, ".update_blocked");
 }

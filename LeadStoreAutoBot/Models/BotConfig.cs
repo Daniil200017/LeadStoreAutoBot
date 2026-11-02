@@ -1,4 +1,4 @@
-using System.Text.Json.Serialization;
+﻿using System.Text.Json.Serialization;
 
 namespace LeadStoreAutoBot.Models;
 
@@ -43,4 +43,39 @@ public class BotConfig
     [JsonPropertyName("regions")]     public Dictionary<string, bool> Regions { get; set; } = new();
 
     [JsonPropertyName("sheet_queue")] public List<string> SheetQueue { get; set; } = new();
+
+    // ── Живучесть и скорость API-режима ──────────────────────────────
+    [JsonPropertyName("api_parallel")]        public int  ApiParallel       { get; set; } = 8;
+    [JsonPropertyName("api_min_interval_ms")] public int  ApiMinIntervalMs  { get; set; } = 50;
+    [JsonPropertyName("api_max_attempts")]    public int  ApiMaxAttempts    { get; set; } = 4;
+    [JsonPropertyName("api_timeout_sec")]     public int  ApiTimeoutSec     { get; set; } = 25;
+    [JsonPropertyName("api_breaker_fails")]   public int  ApiBreakerFails   { get; set; } = 6;
+    [JsonPropertyName("api_breaker_cd_sec")]  public int  ApiBreakerCdSec   { get; set; } = 20;
+    [JsonPropertyName("api_breaker_max_min")] public int  ApiBreakerMaxMin  { get; set; } = 30;
+    [JsonPropertyName("api_resume")]          public bool ApiResume         { get; set; } = true;
+    [JsonPropertyName("api_tuning_version")]  public int  ApiTuningVersion  { get; set; }
+
+    // Последний успешно определённый API-кабинет. Ключ содержит только SHA-256
+    // отпечаток настроек входа, поэтому пароль/токен здесь не дублируются.
+    [JsonPropertyName("api_cabinet_cache_key")]   public string ApiCabinetCacheKey { get; set; } = "";
+    [JsonPropertyName("api_cabinet_user_id")]    public int ApiCabinetUserId { get; set; }
+    [JsonPropertyName("api_cabinet_operators")]  public string[] ApiCabinetOperators { get; set; } = Array.Empty<string>();
+    [JsonPropertyName("api_cabinet_cached_utc")] public DateTime ApiCabinetCachedUtc { get; set; }
+
+    /// <summary>Профиль скорости визуального режима: safe | fast | max.</summary>
+    [JsonPropertyName("selenium_speed")]      public string SeleniumSpeed   { get; set; } = "safe";
+    [JsonPropertyName("selenium_parallel")]   public int SeleniumParallel   { get; set; } = 1;
+
+    /// <summary>Собирает настройки живучести для BotRunner.</summary>
+    public ResilienceOptions ToResilience() => new ResilienceOptions
+    {
+        MaxParallel        = ApiParallel,
+        MinIntervalMs      = ApiMinIntervalMs,
+        MaxAttempts        = ApiMaxAttempts,
+        AttemptTimeoutSec  = ApiTimeoutSec,
+        BreakerFailures    = ApiBreakerFails,
+        BreakerCooldownSec = ApiBreakerCdSec,
+        BreakerMaxWaitMin  = ApiBreakerMaxMin,
+        ResumeEnabled      = ApiResume,
+    }.Sanitized();
 }

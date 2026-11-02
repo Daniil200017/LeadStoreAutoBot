@@ -27,6 +27,7 @@ public class ProstatsProject
 public class ProjectCreateRequest
 {
     [JsonPropertyName("command")]  public string Command  { get; set; } = "gck_project_create";
+    [JsonPropertyName("user_id")]  public int    UserId   { get; set; }
     [JsonPropertyName("type")]     public string Type     { get; set; } = "calls";   // hosts | calls
     [JsonPropertyName("src")]      public string Src      { get; set; } = "mt";      // mt | bl | rt
     [JsonPropertyName("name")]     public string Name     { get; set; } = "";
@@ -35,6 +36,7 @@ public class ProjectCreateRequest
     [JsonPropertyName("status")]   public int    Status   { get; set; } = 1;
     [JsonPropertyName("tag")]      public string Tag      { get; set; } = "";
     [JsonPropertyName("workdays")] public string Workdays { get; set; } = "1234567";
+    [JsonPropertyName("is_crm")]   public int    IsCrm    { get; set; } = 0;
 
     [JsonPropertyName("regions")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -44,6 +46,8 @@ public class ProjectCreateRequest
 /// <summary>Снэпшот существующих проектов — 4 индекса для разных уровней проверки дублей (как в Python).</summary>
 public class ExistingProjectsSnapshot
 {
+    /// <summary>Внутренний id кабинета, обязательный для gck_project_create.</summary>
+    public int? UserId { get; set; }
     /// <summary>Полные имена как пришли (часто с префиксом B1_/B2_/B3_).</summary>
     public HashSet<string> FullNames { get; } = new();
 

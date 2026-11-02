@@ -1,4 +1,4 @@
-@echo off
+﻿@echo off
 REM ============================================================
 REM Сборка LeadStore Auto Bot (C# / WPF / .NET 9)
 REM 1. dotnet publish -> single-file self-contained exe
@@ -18,7 +18,7 @@ dotnet publish LeadStoreAutoBot\LeadStoreAutoBot.csproj ^
     --self-contained true ^
     -p:PublishSingleFile=true ^
     -p:IncludeNativeLibrariesForSelfExtract=true ^
-    -p:IncludeAllContentForSelfExtract=true ^
+    -p:IncludeAllContentForSelfExtract=false ^
     -p:EnableCompressionInSingleFile=true
 
 if errorlevel 1 (
@@ -45,6 +45,7 @@ echo.
 
 REM Поиск iscc.exe
 set ISCC=
+if exist "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe"   set ISCC="%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe"
 if exist "C:\Program Files (x86)\Inno Setup 6\iscc.exe"  set ISCC="C:\Program Files (x86)\Inno Setup 6\iscc.exe"
 if exist "C:\Program Files\Inno Setup 6\iscc.exe"        set ISCC="C:\Program Files\Inno Setup 6\iscc.exe"
 if exist "C:\Program Files (x86)\Inno Setup 5\iscc.exe"  set ISCC="C:\Program Files (x86)\Inno Setup 5\iscc.exe"

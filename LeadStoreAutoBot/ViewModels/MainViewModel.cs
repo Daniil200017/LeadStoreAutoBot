@@ -1,4 +1,4 @@
-using System.Collections.ObjectModel;
+﻿using System.Collections.ObjectModel;
 using System.Linq;
 using System.Windows;
 using System.Windows.Documents;
@@ -38,7 +38,8 @@ public partial class MainViewModel : ViewModelBase
         else                        _selectedSite = _cfg.Site;
 
         // Источники
-        SourceNames = new ObservableCollection<string> { "Сайты", "Звонки" };
+        SourceNames = new ObservableCollection<string>(Constants.SourceTypes.Keys);
+        if (!SourceNames.Contains(_selectedSource)) _selectedSource = "Звонки";
 
         // Дни недели
         Days = new ObservableCollection<DayItem>(
@@ -232,6 +233,191 @@ public partial class MainViewModel : ViewModelBase
 
     [ObservableProperty] private bool _exportLog = App.CurrentConfig.ExportLog;
     partial void OnExportLogChanged(bool value) { _cfg.ExportLog = value; SaveConfig(); }
+
+    // ── Скорость и живучесть API-режима ──────────────────
+    [ObservableProperty] private int _apiParallel = Math.Clamp(App.CurrentConfig.ApiParallel, 1, 50);
+    partial void OnApiParallelChanged(int value)
+    {
+        _cfg.ApiParallel = Math.Clamp(value, 1, 50);
+        OnPropertyChanged(nameof(ApiParallelText));
+        SaveConfig();
+    }
+
+    /// <summary>Подпись под ползунком — чтобы было понятно, что делает цифра.</summary>
+    public string ApiParallelText => ApiParallel <= 1
+        ? "1 — по одному запросу, как раньше (самый щадящий режим)"
+        : $"{ApiParallel} потоков · стабильный темп до 20 запросов/с · автозамедление при сбоях";
+
+    [ObservableProperty] private bool _apiResume = App.CurrentConfig.ApiResume;
+    partial void OnApiResumeChanged(bool value) { _cfg.ApiResume = value; SaveConfig(); }
+
+    // ── Скорость визуального (Selenium) режима ───────────
+    public ObservableCollection<SeleniumSpeed> SeleniumSpeeds { get; } =
+        new(SeleniumSpeed.All);
+
+    [ObservableProperty] private SeleniumSpeed _selectedSeleniumSpeed =
+        SeleniumSpeed.FromKey(App.CurrentConfig.SeleniumSpeed);
+    partial void OnSelectedSeleniumSpeedChanged(SeleniumSpeed value)
+    {
+        _cfg.SeleniumSpeed = value.Key;
+        OnPropertyChanged(nameof(SeleniumSpeedHint));
+        SaveConfig();
+    }
+
+    public string SeleniumSpeedHint => SelectedSeleniumSpeed.Hint;
+
+    [ObservableProperty] private int _seleniumParallel = Math.Clamp(App.CurrentConfig.SeleniumParallel, 1, 4);
+    partial void OnSeleniumParallelChanged(int value)
+    {
+        _cfg.SeleniumParallel = Math.Clamp(value, 1, 4);
+        OnPropertyChanged(nameof(SeleniumParallelHint));
+        SaveConfig();
+    }
+    public string SeleniumParallelHint => SeleniumParallel == 1
+        ? "1 окно — самый щадящий режим"
+        : $"{SeleniumParallel} окна: задачи делятся между независимыми браузерами";
+
+
+    // ── Самопроверка API-движка (кнопки на вкладке Настройки) ───────────
+    // Гоняет движок против симулятора падающего сервиса. Боевой prostats
+    // не трогается вообще — ни одного реального запроса.
+
+    [ObservableProperty] private bool _isSelfTesting;
+
+    /// <summary>Проверка живучести: сервис специально падает, ничего не должно потеряться.</summary>
+    [RelayCommand]
+    private async Task RunSelfTestAsync()
+    {
+        if (IsSelfTesting || App.Bot.IsRunning) return;
+        IsSelfTesting = true;
+        StatusText = "🧪 Проверка живучести...";
+        try
+        {
+            App.Log.Log("", LogLevel.Info);
+            App.Log.Log("🧪 САМОПРОВЕРКА: симулятор падающего сервиса (боевой prostats не трогаем)",
+                        LogLevel.Bold);
+            App.Log.Log("   Займёт около минуты. Смотри лог ниже.", LogLevel.Dim);
+
+            var report = await Task.Run(() => ApiSelfTest.RunAsync(
+                rows: 20,
+                parallel: Math.Max(2, ApiParallel),
+                sink: (m, l) => App.Log.Log(m, l)));
+
+            ShowReport("Проверка живучести", report);
+        }
+        catch (Exception ex)
+        {
+            App.Log.Log($"❌ Самопроверка упала: {ex.Message}", LogLevel.Err);
+            MessageBox.Show("Самопроверка завершилась ошибкой:" + Environment.NewLine + ex.Message,
+                            "Самопроверка", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            IsSelfTesting = false;
+            StatusText = "Готов";
+        }
+    }
+
+    /// <summary>Замер: сколько времени займёт одна и та же работа старым и новым способом.</summary>
+    [RelayCommand]
+    private async Task RunSpeedTestAsync()
+    {
+        if (IsSelfTesting || App.Bot.IsRunning) return;
+        IsSelfTesting = true;
+        StatusText = "⏱ Замер скорости...";
+        try
+        {
+            App.Log.Log("", LogLevel.Info);
+            App.Log.Log("⏱ ЗАМЕР СКОРОСТИ на одинаковых данных (60 проектов, сервис здоров)", LogLevel.Bold);
+            App.Log.Log("   Займёт около минуты.", LogLevel.Dim);
+
+            App.Log.Log("── Старый способ: по одному запросу, пауза 500 мс ──", LogLevel.Info);
+            var swOld = System.Diagnostics.Stopwatch.StartNew();
+            await Task.Run(() => ApiSelfTest.RunAsync(rows: 20, parallel: 1, minIntervalMs: 500,
+                                                      timeoutSec: 40, healthy: true));
+            swOld.Stop();
+            App.Log.Log($"   Старый способ: {swOld.Elapsed.TotalSeconds:F1} c", LogLevel.Warn);
+
+            int par = Math.Max(2, ApiParallel);
+            App.Log.Log($"── Новый способ: {par} запросов одновременно ──", LogLevel.Info);
+            var swNew = System.Diagnostics.Stopwatch.StartNew();
+            await Task.Run(() => ApiSelfTest.RunAsync(rows: 20, parallel: par, minIntervalMs: 120,
+                                                      timeoutSec: 25, healthy: true));
+            swNew.Stop();
+            App.Log.Log($"   Новый способ: {swNew.Elapsed.TotalSeconds:F1} c", LogLevel.Ok);
+
+            double gain = swNew.Elapsed.TotalSeconds > 0.1
+                ? swOld.Elapsed.TotalSeconds / swNew.Elapsed.TotalSeconds : 0;
+
+            var nl = Environment.NewLine;
+            var text =
+                "Одна и та же работа — 60 проектов, здоровый сервис:" + nl + nl +
+                $"Старый способ (по одному):        {swOld.Elapsed.TotalSeconds:F1} сек" + nl +
+                $"Новый способ ({par} одновременно):      {swNew.Elapsed.TotalSeconds:F1} сек" + nl + nl +
+                $"Быстрее в {gain:F1} раза." + nl + nl +
+                "На реальной таблице выигрыш такой же, если prostats в порядке. " +
+                "Если он падает — бот намеренно притормаживает и ждёт, поэтому выигрыш меньше, " +
+                "зато ничего не теряется.";
+
+            App.Log.Log($"🏁 Быстрее в {gain:F1} раза", LogLevel.Bold);
+            MessageBox.Show(text, "Замер скорости", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        catch (Exception ex)
+        {
+            App.Log.Log($"❌ Замер упал: {ex.Message}", LogLevel.Err);
+        }
+        finally
+        {
+            IsSelfTesting = false;
+            StatusText = "Готов";
+        }
+    }
+
+    /// <summary>Замер визуального режима на поддельной CRM.</summary>
+    [RelayCommand]
+    private async Task RunSeleniumTestAsync()
+    {
+        if (IsSelfTesting || App.Bot.IsRunning) return;
+        IsSelfTesting = true;
+        StatusText = "🌐 Проверка визуального режима...";
+        try
+        {
+            App.Log.Log("", LogLevel.Info);
+            App.Log.Log("🌐 ЗАМЕР ВИЗУАЛЬНОГО РЕЖИМА на поддельной CRM (боевая не трогается)", LogLevel.Bold);
+            App.Log.Log("   Откроется скрытый Chrome. Займёт пару минут.", LogLevel.Dim);
+
+            var report = await Task.Run(() => SeleniumSelfTest.RunAsync(
+                projectsPerProfile: 3, headless: true,
+                sink: (m, l) => App.Log.Log(m, l)));
+
+            ShowReport("Визуальный режим", report);
+        }
+        catch (Exception ex)
+        {
+            App.Log.Log($"❌ Замер упал: {ex.Message}", LogLevel.Err);
+            MessageBox.Show("Замер завершился ошибкой:" + Environment.NewLine + ex.Message,
+                            "Визуальный режим", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            IsSelfTesting = false;
+            StatusText = "Готов";
+        }
+    }
+
+    /// <summary>Показывает итоговые строки отчёта окном — чтобы не искать их в логе.</summary>
+    private static void ShowReport(string title, string report)
+    {
+        var lines = report.Replace("\r\n", "\n").Split('\n');
+        int idx = Array.FindLastIndex(lines, l => l.StartsWith("══════════"));
+        var tail = idx >= 0 ? lines.Skip(idx) : lines.AsEnumerable().Reverse().Take(20).Reverse();
+        var text = string.Join(Environment.NewLine, tail.Where(l => l.Trim().Length > 0));
+
+        bool ok = report.Contains("ВСЁ СОШЛОСЬ") || report.Contains("ОТРАБОТАЛ ЧИСТО")
+                  || report.Contains("УСКОРЕНИЕ БЕЗОПАСНО");
+        MessageBox.Show(text, title, MessageBoxButton.OK,
+                        ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
+    }
 
     // ── Таблица ──────────────────────────────────────────
     public ObservableCollection<PhoneRecord> Records { get; } = new();
@@ -455,9 +641,24 @@ public partial class MainViewModel : ViewModelBase
             return;
         }
 
+        if (UseApiMode && SelectedSource is not ("Сайты" or "Звонки"))
+        {
+            App.Log.Log($"❌ Источник «{SelectedSource}» пока доступен только в визуальном режиме.", LogLevel.Err);
+            MessageBox.Show("СМС и ретро-источники CRM пока не поддерживаются внешним API. Выберите обычную платформу и визуальный режим.",
+                "Источник недоступен в API", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
         // Готовим опции
         int.TryParse(Limit, out var limitInt);
         if (limitInt <= 0) limitInt = 10;
+        int.TryParse(RangeFrom, out var rangeFromInt);
+        if (rangeFromInt <= 0) rangeFromInt = 1;
+        int? rangeToInt = int.TryParse(RangeTo, out var parsedRangeTo) && parsedRangeTo > 0
+            ? parsedRangeTo
+            : null;
+        if (rangeToInt.HasValue && rangeToInt.Value < rangeFromInt)
+            (rangeFromInt, rangeToInt) = (rangeToInt.Value, rangeFromInt);
 
         var selectedDays = Days.Where(d => d.IsSelected).Select(d => d.Key).ToArray();
         if (selectedDays.Length == 0) selectedDays = Constants.AllDays;
@@ -477,12 +678,38 @@ public partial class MainViewModel : ViewModelBase
         // URL сайта (для Selenium)
         var siteUrl = Constants.Sites.GetValueOrDefault(_cfg.Site, "https://crm.lead.store");
 
+        // Прерванный прогон: спрашиваем ДО старта, чтобы не потерять уже созданное.
+        RunJournal.Unfinished? resume = null;
+        if (UseApiMode && _cfg.ApiResume)
+        {
+            var prev = RunJournal.FindUnfinished();
+            if (prev != null && prev.Done.Count > 0)
+            {
+                int already = prev.Done.Count(kv => kv.Value == "ok");
+                var nl = Environment.NewLine;
+                var answer = MessageBox.Show(
+                    $"Найден незавершённый прогон от {prev.Started:dd.MM.yyyy HH:mm}." + nl +
+                    $"В нём уже создано проектов: {already}." + nl + nl +
+                    "Продолжить с места остановки?" + nl + nl +
+                    "«Нет» — начать заново (созданное всё равно отсеется как дубли).",
+                    "Продолжить прерванный прогон?",
+                    MessageBoxButton.YesNo, MessageBoxImage.Question);
+
+                if (answer == MessageBoxResult.Yes) resume = prev;
+                else RunJournal.Discard();
+            }
+        }
+
         var opts = new BotRunOptions
         {
+            Resilience     = _cfg.ToResilience(),
+            Speed          = SelectedSeleniumSpeed,
+            SeleniumParallel = SeleniumParallel,
+            ResumeFrom     = resume,
             ApiToken       = ApiToken ?? "",
             Tag            = Tag ?? "",
             Site           = _cfg.Site,
-            SourceType     = SelectedSource == "Сайты" ? "sites" : "calls",
+            SourceType     = Constants.SourceTypes.GetValueOrDefault(SelectedSource, "calls"),
             Limit          = limitInt,
             Days           = selectedDays,
             Operators      = selectedOperators,
@@ -491,6 +718,8 @@ public partial class MainViewModel : ViewModelBase
             SkipDuplicates = SkipDuplicates,
             UseManualTable = UseManualTable,
             SheetUrl       = SheetUrl ?? "",
+            RangeFrom      = rangeFromInt,
+            RangeTo        = rangeToInt,
             SiteUrl        = siteUrl,
             UseQuickUrl    = UseQuickUrl,
             QuickUrl       = QuickUrl ?? "",

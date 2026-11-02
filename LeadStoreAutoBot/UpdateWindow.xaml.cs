@@ -18,11 +18,37 @@ public partial class UpdateWindow : Window
     {
         try
         {
+            // Разбор прошлой попытки обновления. Раньше здесь просто показывалось
+            // «Приложение обновлено!» — даже если обновление на самом деле не применилось.
             if (System.IO.File.Exists(Services.AppPaths.UpdateMarkerPath))
             {
-                var ver = System.IO.File.ReadAllText(Services.AppPaths.UpdateMarkerPath).Trim();
+                var raw = System.IO.File.ReadAllText(Services.AppPaths.UpdateMarkerPath).Trim();
                 try { System.IO.File.Delete(Services.AppPaths.UpdateMarkerPath); } catch { }
-                MessageBox.Show($"Приложение обновлено до версии {ver}!", "Обновление", MessageBoxButton.OK, MessageBoxImage.Information);
+
+                var current = UpdateService.CurrentVersion;
+                if (Version.TryParse(raw, out var target) && target > current)
+                {
+                    // Скачали и подменили exe, а версия не выросла. Значит либо в релиз
+                    // выложили сборку со старым <Version>, либо копирование не прошло
+                    // (нет прав на папку). В любом случае повторять бессмысленно.
+                    UpdateService.Block(target);
+                    var nl = Environment.NewLine;
+                    MessageBox.Show(
+                        $"Обновление до версии {target} не применилось." + nl + nl +
+                        $"Установлена по-прежнему {current}. Такое бывает, если в релиз выложили " +
+                        "сборку со старым номером версии или у программы нет прав на запись в свою папку." + nl + nl +
+                        "Чтобы не качать одно и то же по кругу, автообновление до этой версии отключено. " +
+                        "Программа продолжит работать как обычно — сообщи об этом разработчику.",
+                        "Обновление не применилось",
+                        MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+                else
+                {
+                    // Всё честно обновилось — заодно снимаем старые блокировки.
+                    UpdateService.ClearBlocked();
+                    MessageBox.Show($"Приложение обновлено до версии {raw}!", "Обновление",
+                                    MessageBoxButton.OK, MessageBoxImage.Information);
+                }
             }
             SetStatus("Проверка обновлений...", true);
             var info = await UpdateService.CheckForUpdateAsync();

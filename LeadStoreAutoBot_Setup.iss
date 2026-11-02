@@ -2,7 +2,7 @@
 ; Собирает single-file self-contained exe (~150 МБ внутри установщика).
 
 #define AppName "LeadStore Auto Bot"
-#define AppVersion "2.0"
+#define AppVersion "2.5.3"
 #define AppExeName "LeadStoreAutoBot.exe"
 
 [Setup]
@@ -16,9 +16,9 @@ DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir=.
 OutputBaseFilename=LeadStoreAutoBot_Setup
-SetupIconFile=..\leadstore_bot.ico
-WizardImageFile=..\installer_banner.png
-WizardSmallImageFile=..\installer_small.png
+SetupIconFile=LeadStoreAutoBot\Resources\leadstore_bot.ico
+WizardImageFile=installer\installer_banner.png
+WizardSmallImageFile=installer\installer_small.png
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
@@ -36,11 +36,13 @@ Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"; GroupDescription: "Дополнительно:"
 
 [Files]
-; Пакуем всё содержимое publish-папки рекурсивно
+; Пакуем всё содержимое publish-папки рекурсивно.
+; ВАЖНО: bot_config.json и прочие рантайм-файлы исключены — иначе, если запустить
+; бота прямо из publish, в установщик для сотрудников уедут твои логин/пароль/токен.
 ; (LeadStoreAutoBot.exe + Resources/Sounds/*.wav + selenium-manager/*)
-Source: "LeadStoreAutoBot\bin\Release\net9.0-windows\win-x64\publish\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "LeadStoreAutoBot\bin\Release\net9.0-windows\win-x64\publish\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "selenium-manager\macos\*,selenium-manager\linux\*,bot_config.json,bot_history.json,bot_log.txt,operators_detected.txt,api_selftest.txt,selenium_selftest.txt,.update_done,*.pdb"
 ; Иконка
-Source: "..\leadstore_bot.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "LeadStoreAutoBot\Resources\leadstore_bot.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\leadstore_bot.ico"

@@ -40,6 +40,13 @@ public class GoogleSheetsService
     private string? _accessToken;
     private DateTime _accessTokenExpiresUtc;
 
+    /// <summary>
+    /// Раскраска идёт из нескольких потоков — без этого замка два воркера
+    /// одновременно видели протухший токен и параллельно ходили в oauth,
+    /// затирая друг другу _accessToken.
+    /// </summary>
+    private readonly SemaphoreSlim _tokenLock = new(1, 1);
+
     private string? _clientEmail;
     private BouncyCastleRsa? _rsa;
 
@@ -124,6 +131,19 @@ public class GoogleSheetsService
         if (_accessToken != null && DateTime.UtcNow < _accessTokenExpiresUtc.AddMinutes(-5))
             return _accessToken;
 
+        await _tokenLock.WaitAsync(ct);
+        try
+        {
+            // Пока ждали замок, соседний поток мог уже обновить токен.
+            if (_accessToken != null && DateTime.UtcNow < _accessTokenExpiresUtc.AddMinutes(-5))
+                return _accessToken;
+            return await FetchAccessTokenAsync(log, ct);
+        }
+        finally { _tokenLock.Release(); }
+    }
+
+    private async Task<string> FetchAccessTokenAsync(Action<string>? log, CancellationToken ct)
+    {
         EnsureCredentialsLoaded();
 
         log?.Invoke("собираю JWT");
@@ -179,7 +199,8 @@ public class GoogleSheetsService
     }
 
     /// <summary>
-    /// Загружает строки из первого листа Google Таблицы.
+    /// Загружает строки из листа, указанного параметром gid в ссылке.
+    /// Если gid отсутствует, использует первый лист для обратной совместимости.
     /// Колонки: A=site, B=op (основной), C=mg (менеджер).
     /// </summary>
     public async Task<List<PhoneRecord>> LoadPhonesAsync(
@@ -212,9 +233,29 @@ public class GoogleSheetsService
             sheetsArr.ValueKind != JsonValueKind.Array || sheetsArr.GetArrayLength() == 0)
             throw new InvalidOperationException("В таблице нет листов или нет доступа к ней.");
 
-        var firstProps = sheetsArr[0].GetProperty("properties");
-        var firstTitle = firstProps.TryGetProperty("title", out var t) ? t.GetString() ?? "Лист1" : "Лист1";
-        var firstSheetId = firstProps.TryGetProperty("sheetId", out var sid) ? sid.GetInt32() : 0;
+        JsonElement selectedProps = sheetsArr[0].GetProperty("properties");
+        var requestedSheetId = ExtractSheetGid(sheetUrl);
+        if (requestedSheetId.HasValue)
+        {
+            var found = false;
+            foreach (var sheet in sheetsArr.EnumerateArray())
+            {
+                var props = sheet.GetProperty("properties");
+                if (props.TryGetProperty("sheetId", out var candidateId) &&
+                    candidateId.TryGetInt32(out var value) && value == requestedSheetId.Value)
+                {
+                    selectedProps = props;
+                    found = true;
+                    break;
+                }
+            }
+
+            if (!found)
+                Log($"⚠ лист gid={requestedSheetId.Value} не найден — читаю первый лист");
+        }
+
+        var firstTitle = selectedProps.TryGetProperty("title", out var t) ? t.GetString() ?? "Лист1" : "Лист1";
+        var firstSheetId = selectedProps.TryGetProperty("sheetId", out var sid) ? sid.GetInt32() : 0;
 
         var range = $"{firstTitle}!A:C";
         Log($"шаг 4: чтение значений {range}");
@@ -268,70 +309,147 @@ public class GoogleSheetsService
         return result;
     }
 
-    /// <summary>
-    /// Закрашивает фон ячейки в таблице. Колонка: 1=A(site), 2=B(op), 3=C(mg).
-    /// Цвета: yellow=ok, red=dup, pink=mg==op, blue=no_site.
-    /// </summary>
-    public async Task ColorCellAsync(int rowNum, int columnIdx, string colorKind)
+    private static int? ExtractSheetGid(string sheetUrl)
     {
-        if (string.IsNullOrEmpty(_spreadsheetId) || _firstSheetId == null) return;
-        if (rowNum < 1 || columnIdx < 1) return;
+        if (!Uri.TryCreate(sheetUrl, UriKind.Absolute, out var uri)) return null;
 
-        try
+        // Google обычно кладёт gid во fragment (#gid=...), но встречаются и ссылки ?gid=...
+        var parameters = uri.Query.TrimStart('?') + "&" + uri.Fragment.TrimStart('#');
+        foreach (var part in parameters.Split('&', StringSplitOptions.RemoveEmptyEntries))
         {
-            var token = await GetAccessTokenAsync(null, CancellationToken.None);
-
-            (double r, double g, double b) = colorKind switch
-            {
-                "yellow" => (1.0,  0.95, 0.6),
-                "red"    => (0.97, 0.6,  0.6),
-                "pink"   => (1.0,  0.78, 0.86),
-                "blue"   => (0.6,  0.78, 1.0),
-                _        => (1.0,  1.0,  1.0),
-            };
-
-            var payload = new
-            {
-                requests = new object[]
-                {
-                    new
-                    {
-                        repeatCell = new
-                        {
-                            range = new
-                            {
-                                sheetId          = _firstSheetId,
-                                startRowIndex    = rowNum - 1,
-                                endRowIndex      = rowNum,
-                                startColumnIndex = columnIdx - 1,
-                                endColumnIndex   = columnIdx,
-                            },
-                            cell = new
-                            {
-                                userEnteredFormat = new
-                                {
-                                    backgroundColor = new { red = r, green = g, blue = b }
-                                }
-                            },
-                            fields = "userEnteredFormat.backgroundColor"
-                        }
-                    }
-                }
-            };
-
-            var url = $"https://sheets.googleapis.com/v4/spreadsheets/{Uri.EscapeDataString(_spreadsheetId!)}:batchUpdate";
-            using var req = new HttpRequestMessage(HttpMethod.Post, url);
-            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-            req.Content = JsonContent.Create(payload);
-
-            using var resp = await _http.SendAsync(req);
-            // не критично если упало — раскраска fail-safe
+            var pair = part.Split('=', 2);
+            if (pair.Length == 2 && pair[0].Equals("gid", StringComparison.OrdinalIgnoreCase) &&
+                int.TryParse(Uri.UnescapeDataString(pair[1]), out var gid))
+                return gid;
         }
-        catch
-        {
-            // игнорируем
-        }
+
+        return null;
     }
+
+    /// <summary>Одна ячейка на раскраску. Колонка: 1=A(site), 2=B(op), 3=C(mg).</summary>
+    public readonly record struct CellPaint(int Row, int Column, string ColorKind);
+
+    private static (double R, double G, double B) Rgb(string colorKind) => colorKind switch
+    {
+        "yellow" => (1.0,  0.95, 0.6),
+        "red"    => (0.97, 0.6,  0.6),
+        "pink"   => (1.0,  0.78, 0.86),
+        "blue"   => (0.6,  0.78, 1.0),
+        _        => (1.0,  1.0,  1.0),
+    };
+
+    /// <summary>
+    /// Закрашивает пачку ячеек ОДНИМ batchUpdate вместо запроса на каждую.
+    ///
+    /// Было: по HTTP-вызову на ячейку, все запущены через `_ = ...` без ожидания,
+    /// исключения проглочены. На 300 ячейках это 300 параллельных запросов, часть
+    /// из которых Google режет по лимитам, а при закрытии приложения половина
+    /// просто не долетала — таблица оставалась недокрашенной и никто не знал.
+    ///
+    /// Стало: пачками по 200 запросов, последовательно, с повторами.
+    /// Возвращает сколько ячеек реально закрашено.
+    /// </summary>
+    public async Task<int> ColorCellsAsync(IReadOnlyList<CellPaint> cells,
+                                           Action<string>? log = null,
+                                           CancellationToken ct = default)
+    {
+        if (string.IsNullOrEmpty(_spreadsheetId) || _firstSheetId == null) return 0;
+
+        var valid = cells.Where(c => c.Row >= 1 && c.Column >= 1 && !string.IsNullOrEmpty(c.ColorKind)).ToList();
+        if (valid.Count == 0) return 0;
+
+        int painted = 0;
+        const int ChunkSize = 200;
+
+        for (int offset = 0; offset < valid.Count; offset += ChunkSize)
+        {
+            var chunk = valid.Skip(offset).Take(ChunkSize).ToList();
+            var requests = chunk.Select(c =>
+            {
+                var (r, g, b) = Rgb(c.ColorKind);
+                return (object)new
+                {
+                    repeatCell = new
+                    {
+                        range = new
+                        {
+                            sheetId          = _firstSheetId,
+                            startRowIndex    = c.Row - 1,
+                            endRowIndex      = c.Row,
+                            startColumnIndex = c.Column - 1,
+                            endColumnIndex   = c.Column,
+                        },
+                        cell = new
+                        {
+                            userEnteredFormat = new
+                            {
+                                backgroundColor = new { red = r, green = g, blue = b }
+                            }
+                        },
+                        fields = "userEnteredFormat.backgroundColor"
+                    }
+                };
+            }).ToArray();
+
+            if (await SendBatchUpdateAsync(new { requests }, log, ct))
+                painted += chunk.Count;
+        }
+
+        return painted;
+    }
+
+    /// <summary>Отправка одного batchUpdate с повторами. true — прошло.</summary>
+    private async Task<bool> SendBatchUpdateAsync(object payload, Action<string>? log, CancellationToken ct)
+    {
+        const int Attempts = 4;
+        for (int attempt = 1; attempt <= Attempts; attempt++)
+        {
+            try
+            {
+                var token = await GetAccessTokenAsync(null, ct);
+                var url = $"https://sheets.googleapis.com/v4/spreadsheets/{Uri.EscapeDataString(_spreadsheetId!)}:batchUpdate";
+
+                using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                attemptCts.CancelAfter(TimeSpan.FromSeconds(30));
+
+                using var req = new HttpRequestMessage(HttpMethod.Post, url);
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                req.Content = JsonContent.Create(payload);
+
+                using var resp = await _http.SendAsync(req, attemptCts.Token);
+                if (resp.IsSuccessStatusCode) return true;
+
+                var body = await resp.Content.ReadAsStringAsync(attemptCts.Token);
+                int code = (int)resp.StatusCode;
+
+                // 4xx кроме 429 — сами виноваты, повтор не поможет
+                if (code != 429 && code < 500)
+                {
+                    log?.Invoke($"раскраска отклонена ({code}): {Truncate(body, 200)}");
+                    return false;
+                }
+                log?.Invoke($"раскраска: HTTP {code}, попытка {attempt}/{Attempts}");
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return false;
+            }
+            catch (Exception ex)
+            {
+                log?.Invoke($"раскраска: {ex.GetType().Name}, попытка {attempt}/{Attempts}");
+            }
+
+            if (attempt < Attempts)
+            {
+                try { await Task.Delay(1500 * attempt, ct); } catch { return false; }
+            }
+        }
+        return false;
+    }
+
+    /// <summary>Совместимость: закрасить одну ячейку.</summary>
+    public Task ColorCellAsync(int rowNum, int columnIdx, string colorKind)
+        => ColorCellsAsync(new[] { new CellPaint(rowNum, columnIdx, colorKind) });
 
     private async Task<string> ApiGetAsync(string url, string accessToken, CancellationToken ct)
     {

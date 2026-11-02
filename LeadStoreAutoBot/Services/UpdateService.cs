@@ -41,6 +41,50 @@ public static class UpdateService
         }
     }
 
+    // ── Защита от бесконечного круга обновлений ──────────────────────────
+    //
+    // Если в релизе повесили тег vX, а внутри лежит exe со старой версией
+    // (забыли поднять <Version> в .csproj), то приложение после обновления
+    // снова видит себя устаревшим и качает те же 88 МБ. И так вечно.
+    //
+    // Поэтому: после применения обновления мы запоминаем целевую версию.
+    // Если на следующем старте наша версия всё ещё меньше — значит обновление
+    // не сработало. Такую версию заносим в чёрный список и больше не трогаем.
+
+    /// <summary>Версии, обновление до которых уже провалилось.</summary>
+    public static HashSet<string> LoadBlocked()
+    {
+        try
+        {
+            if (File.Exists(AppPaths.UpdateBlockedPath))
+                return File.ReadAllLines(AppPaths.UpdateBlockedPath)
+                           .Select(l => l.Trim())
+                           .Where(l => l.Length > 0)
+                           .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        }
+        catch { }
+        return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    }
+
+    public static bool IsBlocked(Version v) => LoadBlocked().Contains(v.ToString());
+
+    public static void Block(Version v)
+    {
+        try
+        {
+            var set = LoadBlocked();
+            if (set.Add(v.ToString()))
+                File.WriteAllLines(AppPaths.UpdateBlockedPath, set);
+        }
+        catch { }
+    }
+
+    /// <summary>Снять блокировку (например, релиз перезалили правильным файлом).</summary>
+    public static void ClearBlocked()
+    {
+        try { if (File.Exists(AppPaths.UpdateBlockedPath)) File.Delete(AppPaths.UpdateBlockedPath); } catch { }
+    }
+
     public static async Task<UpdateInfo?> CheckForUpdateAsync(CancellationToken ct = default)
     {
         var url = $"https://api.github.com/repos/{GitHubOwner}/{GitHubRepo}/releases/latest";
@@ -59,6 +103,9 @@ public static class UpdateService
 
         var current = CurrentVersion;
         if (latest <= current) return null;
+
+        // Эту версию уже пробовали поставить и она не прижилась — не крутимся по кругу.
+        if (IsBlocked(latest)) return null;
 
         string? downloadUrl = null;
         if (root.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)

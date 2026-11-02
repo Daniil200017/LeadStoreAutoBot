@@ -1,10 +1,22 @@
-using System.Linq;
+﻿using System.Linq;
 
 namespace LeadStoreAutoBot.Resources;
 
 public static class Constants
 {
     public const string ApiEndpoint = "https://prostats.info/api/index.php";
+
+    public static readonly Dictionary<string, string> SourceTypes = new()
+    {
+        { "Сайты", "sites" },
+        { "Звонки", "calls" },
+        { "СМС", "sms" },
+        { "Ретро сайты", "retro_sites" },
+        { "Ретро звонки", "retro_calls" },
+    };
+
+    public static string SourceDisplay(string? key)
+        => SourceTypes.FirstOrDefault(x => x.Value == key).Key ?? "Звонки";
 
     public static readonly Dictionary<string, string> Sites = new()
     {
@@ -16,6 +28,8 @@ public static class Constants
         { "TehDataPro",  "https://crm.tehdata-pro.ru" },
         { "LeadSatellite", "http://crm.leadsatellite.ru" },
         { "BrainLeads",    "https://brainleads.ru" },
+        // https не проходит: сертификат выписан не на этот хост (SEC_E_WRONG_PRINCIPAL) — идём по http
+        { "LeadFixer",     "http://crm.lead-fixer.ru" },
     };
 
     public static readonly (string Prefix, string Code, string Label, bool DefaultEnabled)[] AllOperators =
@@ -23,6 +37,9 @@ public static class Constants
         ("B1", "rt", "Ростелеком", true),
         ("B2", "bl", "Билайн",     true),
         ("B3", "mt", "МТС",        true),
+        ("B4", "mg", "Мегафон",    false),
+        ("B8", "wz", "B8",         false),
+        ("B9", "seg", "B9",        false),
     };
 
     public static readonly (string Prefix, string Code)[] Operators =
