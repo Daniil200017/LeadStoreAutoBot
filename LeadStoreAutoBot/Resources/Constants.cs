@@ -30,13 +30,13 @@ public static class Constants
         { "BrainLeads",    "https://brainleads.ru" },
         // https не проходит: сертификат выписан не на этот хост (SEC_E_WRONG_PRINCIPAL) — идём по http
         { "LeadFixer",     "http://crm.lead-fixer.ru" },
-        { "OmniLead",      "https://crm.omnilead.ru" },
-        { "GSM B2B",       "https://crm.gsmb2b.ru" },
+        { "OmniLead",      "http://crm.omnilead.ru" },
+        { "GSM B2B",       "http://crm.gsmb2b.ru" },
         { "FrostSale Online", "https://crm.frostsale.online" },
         { "FrostSale RU",  "https://crm.frostsale.ru" },
         { "P-Lead",        "https://crm.p-lead.ru" },
-        { "UL Agency",     "https://crm.ulagency.ru" },
-        { "BFL Activity",  "https://crm.bfl-activity.ru" },
+        { "UL Agency",     "http://crm.ulagency.ru" },
+        { "BFL Activity",  "http://crm.bfl-activity.ru" },
     };
 
     public static readonly (string Prefix, string Code, string Label, bool DefaultEnabled)[] AllOperators =
