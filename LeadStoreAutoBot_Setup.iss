@@ -2,7 +2,7 @@
 ; Собирает single-file self-contained exe (~150 МБ внутри установщика).
 
 #define AppName "LeadStore Auto Bot"
-#define AppVersion "2.5.3"
+#define AppVersion "2.5.4"
 #define AppExeName "LeadStoreAutoBot.exe"
 
 [Setup]
