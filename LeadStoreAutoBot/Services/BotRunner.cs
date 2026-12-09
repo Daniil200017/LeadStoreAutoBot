@@ -1272,6 +1272,9 @@ public class BotRunner
             await ReconcileAsync("🔍 Сверяю результат с сервером...", ct);
 
             // ── Фаза 3: добивка того, что реально не создалось ───────────
+            foreach (var duplicate in jobs.Where(j => j.State == "err" && IsExistingPhoneRejected(j.Error, j.Phone)))
+                MarkExistingPhone(duplicate, duplicate.Error);
+
             var retry = jobs.Where(j => j.State is "err" or "unknown")
                             .Where(j => !IsPhoneContentRejected(j.Error)).ToList();
             if (retry.Count > 0 && !ct.IsCancellationRequested && !throttle.GaveUp)
@@ -1293,6 +1296,9 @@ public class BotRunner
             // хотя форма CRM принимает их. Не роняем весь большой прогон:
             // только такие окончательно отклонённые задания безопасно доздаём
             // через CRM, предварительно проверив точные имена на дубли.
+            foreach (var duplicate in jobs.Where(j => j.State == "err" && IsExistingPhoneRejected(j.Error, j.Phone)))
+                MarkExistingPhone(duplicate, duplicate.Error);
+
             var visualFallback = jobs.Where(j => j.State == "err" && IsPhoneContentRejected(j.Error))
                                      .GroupBy(j => (j.RowNum, j.Phone, j.Ptype, j.BaseName))
                                      .ToList();
@@ -1342,6 +1348,12 @@ public class BotRunner
                             }
                             log($"   ✅ {sample.BaseName}: создан через CRM ({string.Join(", ", opPrefixes)})", LogLevel.Ok);
                         }
+                        catch (InvalidOperationException ex) when (IsExistingPhoneRejected(ex.Message, sample.Phone))
+                        {
+                            foreach (var job in missing)
+                                MarkExistingPhone(job, ex.Message);
+                            log($"   ⏭ {sample.BaseName}: CRM отклонила создание, номер уже есть в другом проекте.", LogLevel.Info);
+                        }
                         catch (Exception ex)
                         {
                             foreach (var j in missing)
@@ -1357,6 +1369,15 @@ public class BotRunner
             }
 
             completed = !ct.IsCancellationRequested && !throttle.GaveUp;
+
+            void MarkExistingPhone(ApiJob job, string? reason)
+            {
+                job.State = "dup";
+                job.Error = null;
+                statsSkipped++;
+                detailsSkipped.Add($"{job.FullName} (номер уже есть в CRM)");
+                journal?.Record(job.FullName, job.RowNum, "dup", reason);
+            }
 
             // Локальная функция: подтягивает состояние с сервера и чинит статусы
             async Task ReconcileAsync(string title, CancellationToken token)
@@ -1482,7 +1503,7 @@ public class BotRunner
 
                 bool anyOk   = rowJobs.Any(j => j.State == "ok");
                 bool anyFail = rowJobs.Any(j => j.State is "err" or "unknown" or "skipped" or "");
-                bool anyDup  = dupPhones.Any(d => d.Row == rec.RowNum);
+                bool anyDup  = rowJobs.Any(j => j.State == "dup") || dupPhones.Any(d => d.Row == rec.RowNum);
 
                 if (anyOk) phonesOk++;
 
@@ -1490,7 +1511,7 @@ public class BotRunner
                 if (rec.Status != "no_site")
                     cb.RowStatusChanged?.Invoke(rec, status);
 
-                string color = anyFail ? "red" : anyDup && !anyOk ? "red" : anyOk ? "yellow" : "";
+                string color = anyFail ? "red" : anyOk ? "yellow" : "";
                 if (color == "") continue;
 
                 if (!string.IsNullOrEmpty(rec.Op))
@@ -1567,6 +1588,12 @@ public class BotRunner
     private static IEnumerable<PhoneRecord> ApplyRange(IEnumerable<PhoneRecord> records, BotRunOptions opts)
         => records.Where(r => r.RowNum >= Math.Max(1, opts.RangeFrom)
                               && (!opts.RangeTo.HasValue || r.RowNum <= opts.RangeTo.Value));
+
+    internal static bool IsExistingPhoneRejected(string? error, string phone)
+        => !string.IsNullOrWhiteSpace(error) && !string.IsNullOrWhiteSpace(phone)
+           && System.Text.RegularExpressions.Regex.IsMatch(error,
+               @"\bномер\s+" + System.Text.RegularExpressions.Regex.Escape(phone) + @"\s+уже\s+есть\s+в\s+проекте\b",
+               System.Text.RegularExpressions.RegexOptions.IgnoreCase);
 
     private static bool IsPhoneContentRejected(string? error)
         => !string.IsNullOrWhiteSpace(error)

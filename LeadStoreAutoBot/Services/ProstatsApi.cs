@@ -69,8 +69,10 @@ public class ProstatsApi : IProjectApi
             int code = (int)resp.StatusCode;
             if (code is 429 or 408 || code >= 500)
                 return ApiCallResult.Retry($"HTTP {code}");
-            if (code is 401 or 403)
-                return ApiCallResult.Fatal($"HTTP {code} — токен не принят");
+            if (code == 401)
+                return ApiCallResult.Fatal("HTTP 401 — API не подтвердил авторизацию");
+            if (code == 403)
+                return ApiCallResult.Fatal("HTTP 403 — API запретил запрос. Проверьте токен и права на создание проектов в кабинете");
 
             try
             {
