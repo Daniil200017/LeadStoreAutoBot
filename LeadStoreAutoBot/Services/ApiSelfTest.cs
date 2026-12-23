@@ -72,7 +72,7 @@ public static class ApiSelfTest
         Log($"Сервис: {(healthy ? "здоровый" : "падающий (таймауты, 502, окна недоступности)")}");
         Log("");
 
-        using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+        using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(9));
         var ct = cts.Token;
         using var pauseGate = new ManualResetEventSlim(true);
         using var throttle = new ApiThrottle(res, c => sim.PingAsync("t", 5, c), Log);

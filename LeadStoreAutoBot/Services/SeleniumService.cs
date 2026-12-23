@@ -255,6 +255,18 @@ public class SeleniumService : IDisposable
     /// </summary>
     private void EnterFrame(int timeoutMs = 25000)
     {
+        try { WaitForFrame(timeoutMs); }
+        catch (TimeoutException)
+        {
+            Log?.Invoke("⏳ CRM загружается медленно. Обновляю страницу один раз.", LogLevel.Warn);
+            Driver.SwitchTo().DefaultContent();
+            Driver.Navigate().Refresh();
+            WaitForFrame(timeoutMs);
+        }
+    }
+
+    private void WaitForFrame(int timeoutMs)
+    {
         var d = Driver;
         d.SwitchTo().DefaultContent();
 
@@ -270,13 +282,12 @@ public class SeleniumService : IDisposable
                     return;
                 }
             }
-            catch (WebDriverException) { throw; }
-            catch { }
+            catch (StaleElementReferenceException) { d.SwitchTo().DefaultContent(); }
+            catch (NoSuchFrameException) { d.SwitchTo().DefaultContent(); }
             Thread.Sleep(120);
         }
 
-        DumpPage("no-frame");
-        throw new InvalidOperationException(
+        throw new TimeoutException(
             "не найден рабочий фрейм CRM (iframe#visit-rt) — страница не догрузилась или снова изменилась вёрстка");
     }
 
@@ -395,6 +406,23 @@ public class SeleniumService : IDisposable
             foreach (var chunk in requested.Chunk(40))
             {
                 ct.ThrowIfCancellationRequested();
+                // При сбое повторяем только текущие 40 имён. Уже проверенные блоки не запрашиваем.
+                for (int attempt = 1; ; attempt++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    try { ReadChunk(chunk); break; }
+                    catch (Exception ex) when (attempt < 3 && (ex is System.Text.Json.JsonException ||
+                        ex.Message.Contains("HTTP 5") || ex.Message.Contains("HTTP 0") ||
+                        ex.Message.Contains("HTTP 429") || ex.Message.Contains("Пустой ответ")))
+                    {
+                        Log?.Invoke($"⏳ CRM не ответила. Повторю проверку блока через {3 * attempt} с.", LogLevel.Warn);
+                        if (ct.WaitHandle.WaitOne(3000 * attempt)) ct.ThrowIfCancellationRequested();
+                    }
+                }
+            }
+
+            void ReadChunk(string[] chunk)
+            {
                 var raw = ((IJavaScriptExecutor)d).ExecuteAsyncScript(@"
 var names=arguments[0], done=arguments[arguments.length-1];
 var token='';
@@ -425,7 +453,7 @@ fetch('/admin/visit/rt-project-group-load', {
                     // отсутствует и его можно безопасно создавать.
                     if (message.Contains("Не найдено ни одного проекта", StringComparison.OrdinalIgnoreCase)
                         || message.Contains("проекты не найдены", StringComparison.OrdinalIgnoreCase))
-                        continue;
+                        return;
 
                     throw new InvalidOperationException("Точечная сверка отклонена CRM: " + message);
                 }
@@ -531,6 +559,9 @@ fetch('/admin/visit/rt-project-group-load', {
         }
         finally { LeaveFrame(); }
     }
+
+    internal static string[] MissingOperators(HashSet<string> names, string name, string[] operators)
+        => names.Contains(name) ? [] : operators.Where(op => !names.Contains(op + "_" + name)).ToArray();
 
     internal static bool ProjectExists(HashSet<string> names, string name, string[] operators)
         => names.Contains(name) || (operators.Length > 0 && operators.All(op => names.Contains(op + "_" + name)));

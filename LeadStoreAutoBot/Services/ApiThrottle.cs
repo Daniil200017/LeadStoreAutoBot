@@ -33,6 +33,21 @@ public sealed class ApiThrottle : IDisposable
     private long _lastStartTicks;
     private int _consecutiveFailures;
     private int _extraDelayMs;
+    private int _limit, _active, _fast;
+    private TaskCompletionSource<bool>? _capacity;
+    internal int CurrentLimit { get { lock (_sync) return _limit; } }
+
+    private void SignalCapacity()
+    {
+        _capacity?.TrySetResult(true);
+        _capacity = null;
+    }
+
+    private void SlowDown()
+    {
+        _fast = 0;
+        _limit = Math.Max(1, _limit / 2);
+    }
 
     /// <summary>Сервис не поднялся за отведённое время — новые задания брать нельзя.</summary>
     public bool GaveUp { get; private set; }
@@ -51,6 +66,7 @@ public sealed class ApiThrottle : IDisposable
                        Action<string>? status = null)
     {
         _o = options;
+        _limit = Math.Min(8, options.MaxParallel);
         _probe = healthProbe;
         _log = log;
         _status = status;
@@ -71,6 +87,8 @@ public sealed class ApiThrottle : IDisposable
             {
                 if (GaveUp) return false;
                 wait = _breaker?.Task;
+                if (wait == null && _active >= _limit)
+                    wait = (_capacity ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
             }
             if (wait != null)
             {
@@ -93,12 +111,13 @@ public sealed class ApiThrottle : IDisposable
                         {
                             ct.ThrowIfCancellationRequested();
                             if (GaveUp) return false;
-                            if (_breaker != null) break;
+                            if (_breaker != null || _active >= _limit) break;
                             long now = Environment.TickCount64;
                             delay = Math.Max(_retryAfterTicks, _lastStartTicks + _o.MinIntervalMs + _extraDelayMs) - now;
                             if (delay <= 0)
                             {
                                 _lastStartTicks = now;
+                                _active++;
                                 granted = true;
                                 return true;
                             }
@@ -112,14 +131,30 @@ public sealed class ApiThrottle : IDisposable
         }
     }
 
-    public void Release() => _slots.Release();
+    public void Release()
+    {
+        lock (_sync)
+        {
+            _active--;
+            if (_active < _limit) SignalCapacity();
+        }
+        _slots.Release();
+    }
 
     /// <summary>Запрос прошёл — сбрасываем счётчик отказов и потихоньку разгоняемся обратно.</summary>
-    public void ReportSuccess()
+    public void ReportSuccess(long elapsedMs = 0)
     {
         lock (_sync)
         {
             _consecutiveFailures = 0;
+            if (elapsedMs >= 5000) SlowDown();
+            else if (elapsedMs >= 2000) _fast = 0;
+            else if (_limit < _o.MaxParallel && ++_fast >= Math.Max(4, _limit / 2))
+            {
+                _fast = 0;
+                _limit = Math.Min(_o.MaxParallel, _limit + Math.Max(1, _limit / 2));
+                SignalCapacity();
+            }
             _extraDelayMs = _extraDelayMs > 50 ? (int)(_extraDelayMs * 0.7) : 0;
         }
     }
@@ -129,6 +164,7 @@ public sealed class ApiThrottle : IDisposable
         lock (_sync)
         {
             if (ct.IsCancellationRequested || GaveUp) return;
+            SlowDown();
             _extraDelayMs = Math.Min(_extraDelayMs * 2 + 100, 3000);
             if (retryAfter is { } delay && delay > TimeSpan.Zero)
             {
@@ -219,6 +255,7 @@ public sealed class ApiThrottle : IDisposable
         {
             b = _breaker;
             _breaker = null;
+            SignalCapacity();
             _consecutiveFailures = 0;
         }
         b?.TrySetResult(true);

@@ -62,9 +62,9 @@
                 <StackPanel>
                     <TextBlock Style="{StaticResource HeaderText}" Text="⚡ Скорость API-режима" Margin="0,0,0,4"/>
                     <TextBlock Style="{StaticResource MutedText}" TextWrapping="Wrap" Margin="0,0,0,12"
-                               Text="Сервис заявляет до 100 запросов/с, но стабильный профиль использует до 20 запросов/с. При перегрузке, PHP-ошибках и зависаниях бот сам снизит темп, сверит результат и доздаст только подтверждённо отсутствующие проекты."/>
+                               Text="Бот начинает максимум с 8 одновременных запросов. При быстрых ответах увеличивает их число до выбранного предела, при задержках и сбоях снижает его до одного."/>
 
-                    <TextBlock Style="{StaticResource MutedText}" Text="Параллельных запросов"/>
+                    <TextBlock Style="{StaticResource MutedText}" Text="Максимум параллельных запросов"/>
                     <Slider Minimum="1" Maximum="50"
                             Value="{Binding ApiParallel}"
                             TickFrequency="1" IsSnapToTickEnabled="True"
@@ -77,7 +77,7 @@
                     <ui:ToggleSwitch Content="Продолжать прерванный прогон"
                                      IsChecked="{Binding ApiResume}"/>
                     <TextBlock Style="{StaticResource MutedText}" TextWrapping="Wrap" Margin="0,4,0,0"
-                               Text="Если прогон оборвался (Стоп, сбой, выключили комп) — при следующем запуске бот спросит, продолжить ли с места остановки. Уже созданные проекты повторно создаваться не будут."/>
+                               Text="Для API и браузера строки и настройки сохраняются на этом ПК до завершения. Чтобы продолжить, выберите тот же кабинет, источник и режим. Бот проверит карточки в CRM перед отправкой."/>
                 </StackPanel>
             </Border>
 

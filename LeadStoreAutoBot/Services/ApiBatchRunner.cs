@@ -115,6 +115,7 @@ public sealed class ApiBatchRunner
                     waiting.ThrowIfCancellationRequested();
                     if (!pauseGate.IsSet || throttle.IsOpen || throttle.GaveUp) continue;
                     job.Attempts = attempt;
+                    long started = Environment.TickCount64;
                     try
                     {
                         r = await _api.CreateProjectAsync(token, request, _o.AttemptTimeoutSec, ct)
@@ -128,6 +129,8 @@ public sealed class ApiBatchRunner
                     {
                         r = ApiCallResult.Timeout($"Связь прервалась ({ex.GetType().Name})");
                     }
+                    if (r.Kind == ApiResultKind.Success)
+                        throttle.ReportSuccess(Environment.TickCount64 - started);
                     if (r.Kind == ApiResultKind.Fatal) throw new FatalApiException(r.Error);
                     if (r.Kind is ApiResultKind.Unknown or ApiResultKind.Retryable)
                         throttle.ReportServiceFailure(r.Error ?? "сбой", ct, r.RetryAfter);
@@ -139,7 +142,6 @@ public sealed class ApiBatchRunner
             switch (r.Kind)
             {
                 case ApiResultKind.Success:
-                    throttle.ReportSuccess();
                     job.State = "ok";
                     job.Error = null;
                     return;

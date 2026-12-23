@@ -1,3 +1,4 @@
+using LeadStoreAutoBot.Models;
 using System.IO;
 using System.Text;
 using System.Text.Json;
@@ -5,23 +6,71 @@ using System.Text.Json;
 namespace LeadStoreAutoBot.Services;
 
 /// <summary>
-/// Журнал прогона на диске (JSONL рядом с exe, <c>bot_run_journal.jsonl</c>).
-///
-/// Зачем: если приложение убьют, комп уснёт или вырубят свет посреди прогона,
-/// без журнала мы теряем ВСЁ — что успели создать, что было дублем, что упало.
-/// Каждый результат пишется на диск сразу, поэтому потерять можно максимум
-/// один запрос, который был в полёте.
-///
-/// Формат — по строке на событие:
-///   {"t":"start","run":"...","ts":"...","sheet":"...","tag":"...","total":123}
-///   {"t":"job","name":"B1_79001112233_site_O","row":12,"state":"ok"}
-///   {"t":"end","run":"...","ts":"..."}
-/// Отсутствие строки "end" = прогон был прерван, его можно продолжить.
+/// Снимок очереди до первого запроса и журнал ответов API рядом с программой.
+/// При восстановлении источником подтверждения служит актуальная сверка с CRM.
+/// Старый формат start/job/end используется изолированным тестом остановки.
 /// </summary>
 public sealed class RunJournal : IDisposable
 {
     private readonly object _sync = new();
     private readonly StreamWriter? _w;
+
+    public sealed record Row(int Number, string Site, string Op, string Mg);
+    public sealed record Snapshot(string Path, string Tag, DateTime Started, string Sheet, Row[] Rows,
+        string[] Operators, int Limit, string[] Days, int[] Regions, string[] RegionNames, int From, int? To);
+    private string? _queuePath;
+
+    private static string Prefix(BotRunOptions opts, bool api)
+        => $"queue-{(api ? "api" : "visual")}-{BotRunner.CabinetCacheKey(api ? opts : opts with { ApiToken = "" })}-";
+
+    internal static IEnumerable<Snapshot> Queues(BotRunOptions opts, bool api, string? folder = null)
+    {
+        string[] files;
+        try { files = Directory.GetFiles(folder ?? AppPaths.BaseDirectory, Prefix(opts, api) + "*.jsonl"); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { yield break; }
+        foreach (var file in files.OrderByDescending(File.GetLastWriteTimeUtc))
+        {
+            Snapshot? data;
+            try
+            {
+                data = JsonSerializer.Deserialize<Snapshot>(File.ReadLines(file).First(), Json);
+            }
+            catch { continue; }
+            if (data is { Rows.Length: > 0, Operators.Length: > 0, Days: not null, Regions: not null, RegionNames: not null, Sheet: not null }) yield return data with { Path = file };
+        }
+    }
+
+    private static Row[] Freeze(IEnumerable<PhoneRecord> rows)
+        => rows.Select(r => new Row(r.RowNum, r.Site, r.Op, r.Mg)).ToArray();
+
+    internal static void ValidateRows(BotRunOptions opts, IEnumerable<PhoneRecord> rows)
+    {
+        if (opts.ResumeFrom is { } saved && !saved.Rows.SequenceEqual(Freeze(rows)))
+            throw new InvalidOperationException("Строки изменились. Очередь сохранена. Проверьте таблицу и начните новый прогон.");
+    }
+
+    internal static RunJournal? SaveQueue(BotRunOptions opts, List<PhoneRecord> rows, bool api, string? folder = null)
+    {
+        ValidateRows(opts, rows);
+        if (opts.Resilience?.ResumeEnabled == false) return null;
+        var id = Guid.NewGuid().ToString("N");
+        string path = opts.ResumeFrom?.Path ?? Path.Combine(folder ?? AppPaths.BaseDirectory, Prefix(opts, api) + id + ".jsonl");
+        if (opts.ResumeFrom == null)
+        {
+            var snapshot = new Snapshot("", opts.Tag, DateTime.Now, opts.UseManualTable ? "" : opts.SheetUrl,
+                Freeze(rows), opts.Operators.Select(o => o.Prefix).ToArray(), opts.Limit, opts.Days,
+                opts.RegionCodes, opts.RegionNames, opts.RangeFrom, opts.RangeTo);
+            var temp = path + ".tmp";
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(snapshot, Json) + Environment.NewLine));
+                stream.Flush(true);
+            }
+            File.Move(temp, path);
+        }
+        var writer = new StreamWriter(path, true, new UTF8Encoding(false)) { AutoFlush = true };
+        return new RunJournal(id, writer) { _queuePath = path };
+    }
 
     public string RunId { get; }
     public bool CanResume => _w != null;
@@ -84,6 +133,12 @@ public sealed class RunJournal : IDisposable
     /// <summary>Помечает прогон завершённым — значит продолжать нечего.</summary>
     public void Finish()
     {
+        if (_queuePath != null)
+        {
+            Dispose();
+            try { File.Delete(_queuePath); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            return;
+        }
         if (_w == null) return;
         try
         {

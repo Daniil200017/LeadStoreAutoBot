@@ -688,34 +688,11 @@ public partial class MainViewModel : ViewModelBase
         // URL сайта (для Selenium)
         var siteUrl = Constants.Sites.GetValueOrDefault(_cfg.Site, "https://crm.lead.store");
 
-        // Прерванный прогон: спрашиваем ДО старта, чтобы не потерять уже созданное.
-        RunJournal.Unfinished? resume = null;
-        if (UseApiMode && _cfg.ApiResume)
-        {
-            var prev = RunJournal.FindUnfinished();
-            if (prev != null)
-            {
-                int already = prev.Done.Count(kv => kv.Value == "ok");
-                var nl = Environment.NewLine;
-                var answer = MessageBox.Show(
-                    $"Найден незавершённый прогон от {prev.Started:dd.MM.yyyy HH:mm}." + nl +
-                    $"В нём уже создано проектов: {already}." + nl + nl +
-                    "Продолжить с места остановки?" + nl + nl +
-                    "«Да» — сверить текущие строки с CRM. «Нет» — начать заново с выбранными настройками.",
-                    "Продолжить прерванный прогон?",
-                    MessageBoxButton.YesNo, MessageBoxImage.Question);
-
-                if (answer == MessageBoxResult.Yes) resume = prev;
-                else RunJournal.Discard();
-            }
-        }
-
         var opts = new BotRunOptions
         {
             Resilience     = _cfg.ToResilience(),
             Speed          = SelectedSeleniumSpeed,
             SeleniumParallel = SeleniumParallel,
-            ResumeFrom     = resume,
             ApiToken       = ApiToken ?? "",
             Tag            = Tag ?? "",
             Site           = _cfg.Site,
@@ -737,6 +714,35 @@ public partial class MainViewModel : ViewModelBase
             Password       = Password ?? "",
             Records        = Records.Where(r => r.HasData).ToList(),
         };
+
+        if (_cfg.ApiResume)
+        {
+            foreach (var saved in RunJournal.Queues(opts, UseApiMode))
+            {
+                var response = MessageBox.Show(
+                    $"Очередь от {saved.Started:dd.MM HH:mm} · {saved.Rows.Length} строк · тег {saved.Tag}\n" +
+                    $"{string.Join(", ", saved.Operators)} · лимит {saved.Limit} · {(saved.Sheet == "" ? "ручной ввод" : "Google Таблица")}\n\n" +
+                    "Да — загрузить сохранённые строки вместо текущих и сверить с CRM.\n" +
+                    "Нет — оставить очередь на потом и перейти дальше.\nОтмена — остановить запуск.",
+                    "Продолжить прерванный прогон?", MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
+                if (response == MessageBoxResult.Cancel) return;
+                if (response != MessageBoxResult.Yes) continue;
+                var operators = Constants.AllOperators.Where(o => saved.Operators.Contains(o.Prefix))
+                    .Select(o => (o.Prefix, o.Code)).ToArray();
+                if (operators.Length == 0 || operators.Length != saved.Operators.Length)
+                {
+                    App.Log.Log("Не удалось восстановить операторов. Очередь сохранена.", LogLevel.Warn);
+                    return;
+                }
+                var restored = saved.Rows.Select(r => new PhoneRecord
+                    { RowNum = r.Number, Site = r.Site, Op = r.Op, Mg = r.Mg }).ToList();
+                opts = opts with { ResumeFrom = saved, Tag = saved.Tag, Days = saved.Days, Limit = saved.Limit,
+                    RegionCodes = saved.Regions, RegionNames = saved.RegionNames, Operators = operators,
+                    RangeFrom = saved.From, RangeTo = saved.To, SheetUrl = saved.Sheet, SkipDuplicates = true,
+                    UseManualTable = saved.Sheet == "", Records = restored };
+                break;
+            }
+        }
 
         // Сброс статистики
         StatCreated = 0; StatSkipped = 0; StatErrors = 0;
@@ -810,6 +816,7 @@ public partial class MainViewModel : ViewModelBase
             StatusTextChanged = txt => dispatcher.BeginInvoke(() => StatusText = txt),
         };
 
+        if (opts.ResumeFrom != null && opts.UseManualTable) callbacks.RowsLoaded?.Invoke(opts.Records);
         try
         {
             if (UseApiMode)

@@ -106,6 +106,52 @@ internal static class ApiRegressionTests
         using var pauseStop = new CancellationTokenSource(150);
         await Send(denied, [Job(4)], pauseStop.Token);
         Check(denied.Calls == 1, "Стоп на паузе не отправляет запросов");
+        using var adaptive = new ApiThrottle(options, _ => Task.FromResult(true), Log);
+        for (int i = 0; i < 500; i++) adaptive.ReportSuccess(250);
+        Check(adaptive.CurrentLimit == 32, "Разгон ограничен настройкой");
+        adaptive.ReportSuccess(6000);
+        Check(adaptive.CurrentLimit == 16, "Медленный ответ снижает параллельность");
+        for (int i = 0; i < 4; i++) adaptive.ReportServiceFailure("502", ct);
+        Check(adaptive.CurrentLimit == 1, "При сбоях остаётся один запрос");
+        Check(await adaptive.WaitTurnAsync(ct), "Один запрос допущен");
+        var blocked = adaptive.WaitTurnAsync(ct);
+        Check(!blocked.IsCompleted, "Следующий запрос ждёт освобождения лимита");
+        adaptive.Release();
+        Check(await blocked, "Очередь продолжилась");
+        adaptive.Release();
+        Check(SeleniumService.MissingOperators(["B1_test"], "test", ["B1","B2","B3"])
+            .SequenceEqual(new[] { "B2","B3" }), "Создание только недостающих операторов");
+        var opts = new BotRunOptions
+        {
+            ApiToken = "test-key", SiteUrl = "https://example.invalid", Login = "sample", Password = "test-password",
+            Site = "sample", SourceType = "calls", Limit = 12, Days = ["Пн"], Tag = "sample",
+            RegionCodes = [], RegionNames = [], SkipDuplicates = true, RangeFrom = 2, RangeTo = 2,
+            UseManualTable = true, Records = [new() { RowNum = 1 }, new() { RowNum = 2, Op = "70000000000" }, new() { RowNum = 3 }]
+        };
+        var rows = BotRunner.ApplyRange(opts.Records, opts).ToList();
+        Check(rows.Count == 1 && rows[0].RowNum == 2, "Обе границы диапазона");
+        var dir = System.IO.Directory.CreateTempSubdirectory("bot-queue-");
+        using (var first = RunJournal.SaveQueue(opts, rows, true, dir.FullName))
+            first!.Record("B1_test", 2, "unknown");
+        var saved = RunJournal.Queues(opts, true, dir.FullName).Single();
+        Check(saved.Rows.Single().Op == rows[0].Op && saved.Limit == 12 &&
+            !System.IO.File.ReadAllText(saved.Path).Contains(opts.ApiToken), "Восстановление строки и настроек без токена");
+        Check(!RunJournal.Queues(opts with { Login = "other" }, true, dir.FullName).Any() &&
+            !RunJournal.Queues(opts, false, dir.FullName).Any(), "Очереди разделены по кабинетам и режимам");
+        var resume = opts with { ResumeFrom = saved };
+        bool mismatch = false;
+        try { RunJournal.ValidateRows(resume, opts.Records); }
+        catch (InvalidOperationException) { mismatch = true; }
+        Check(mismatch, "Изменённые строки блокируют возобновление");
+        using (var second = RunJournal.SaveQueue(opts, rows, true, dir.FullName))
+            second!.Record("B2_test", 2, "unknown");
+        Check(RunJournal.Queues(opts, true, dir.FullName).Count() == 2, "Новый запуск сохраняет предыдущую очередь");
+        using (var reopened = RunJournal.SaveQueue(resume, rows, true, dir.FullName)) reopened!.Finish();
+        Check(RunJournal.Queues(opts, true, dir.FullName).Count() == 1, "Удалена только завершённая очередь");
+        var remaining = RunJournal.Queues(opts, true, dir.FullName).Single();
+        using (var last = RunJournal.SaveQueue(opts with { ResumeFrom = remaining }, rows, true, dir.FullName))
+            last!.Finish();
+        dir.Delete();
         return report.AppendLine("РЕЗУЛЬТАТ: OK").ToString();
     }
 }

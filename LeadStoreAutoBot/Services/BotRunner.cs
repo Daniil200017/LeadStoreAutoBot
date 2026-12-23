@@ -8,7 +8,7 @@ using LeadStoreAutoBot.Resources;
 namespace LeadStoreAutoBot.Services;
 
 /// <summary>Параметры запуска бота — то что выбрано в UI.</summary>
-public class BotRunOptions
+public record BotRunOptions
 {
     public required string ApiToken    { get; init; }
     public required string Tag         { get; init; }
@@ -45,7 +45,7 @@ public class BotRunOptions
     public int SeleniumParallel { get; init; } = 1;
 
     /// <summary>Прерванный прогон, который пользователь согласился продолжить (null — начинаем с нуля).</summary>
-    public RunJournal.Unfinished? ResumeFrom { get; init; }
+    public RunJournal.Snapshot? ResumeFrom { get; init; }
 }
 
 /// <summary>Колбэки для отчётов о прогрессе в UI.</summary>
@@ -83,7 +83,7 @@ public class BotRunner
 
     public BotRunner(IProjectApi api) { _api = api; }
 
-    private static string CabinetCacheKey(BotRunOptions opts)
+    internal static string CabinetCacheKey(BotRunOptions opts)
     {
         var identity = opts.UseQuickUrl ? opts.QuickUrl : opts.Login;
         var raw = $"{opts.SiteUrl.TrimEnd('/').ToLowerInvariant()}|{identity}|{opts.ApiToken}|{opts.SourceType}";
@@ -237,7 +237,9 @@ public class BotRunner
                     sheetsCts.CancelAfter(TimeSpan.FromSeconds(60));
                     var loaded = await App.Sheets.LoadPhonesAsync(opts.SheetUrl,
                         s => log("  → " + s, LogLevel.Dim), sheetsCts.Token);
-                    workRecs = loaded.Where(r => r.HasData).ToList();
+                    var rows = loaded.Where(r => r.HasData).ToList();
+                    workRecs = ApplyRange(rows, opts).ToList();
+                    cb.RowsLoaded?.Invoke(rows);
                     log($"✅ Загружено: {workRecs.Count} строк", LogLevel.Ok);
                 }
                 catch (Exception ex)
@@ -250,11 +252,9 @@ public class BotRunner
                     log("❌ В таблице нет данных для работы.", LogLevel.Err);
                     return;
                 }
-                // Показываем загруженные данные на вкладке "Таблица" — чтобы пользователь
-                // видел что бот сейчас обрабатывает (в Python было self.records = ...).
-                cb.RowsLoaded?.Invoke(workRecs);
             }
 
+            using var visualQueue = RunJournal.SaveQueue(opts, workRecs, false);
             string siteUrl = opts.SiteUrl;
             log($"🌐 Открываю Chrome...", LogLevel.Info);
             cb.StatusTextChanged?.Invoke("🌐 Запуск браузера...");
@@ -327,12 +327,18 @@ public class BotRunner
                 }).Where(x => x != null).Select(x => x!).ToArray();
             exactLookupNames = expectedBaseNames.SelectMany(name =>
                 new[] { name }.Concat(operatorPrefixes.Select(op => op + "_" + name))).ToArray();
-            if (opts.SkipDuplicates)
+            if (opts.SkipDuplicates || opts.ResumeFrom != null)
             {
                 log("🔍 Загружаю список существующих проектов...", LogLevel.Info);
                 try
                 {
                     existing = await Task.Run(() => selenium.FindExistingProjectNames(siteUrl, exactLookupNames, ct), ct);
+                    if (opts.ResumeFrom != null)
+                    {
+                        await Task.Delay(3000, ct);
+                        var unresolved = exactLookupNames.Where(n => !existing.Contains(n)).ToArray();
+                        existing.UnionWith(await Task.Run(() => selenium.FindExistingProjectNames(siteUrl, unresolved, ct), ct));
+                    }
                     log($"  Найдено существующих: {existing.Count}", LogLevel.Dim);
                 }
                 catch (Exception ex)
@@ -361,6 +367,7 @@ public class BotRunner
             }
 
             bool dispatchInterrupted = false;
+            string[] Missing(string name) => SeleniumService.MissingOperators(existing, name, operatorPrefixes);
             var scheduled = new HashSet<string>(StringComparer.Ordinal);
             // ── Фаза 1 ───────────────────────────────────────────────────
             if (seleniumWorkers.Count > 1)
@@ -372,13 +379,12 @@ public class BotRunner
                     if (!string.IsNullOrEmpty(rec.Mg)) queue.Enqueue((rec.Mg, "M", rec));
                 }
                 var sync = new object();
-                bool stopDispatch = false;
+                var retired = new HashSet<SeleniumService>();
                 var tasks = seleniumWorkers.Select((worker, workerIndex) => Task.Run(() =>
                 {
                     while (!ct.IsCancellationRequested)
                     {
                         _pauseGate.Wait(ct);
-                        lock (sync) { if (stopDispatch) return; }
                         if (!queue.TryDequeue(out var job)) return;
                         var (phone, ptype, rec) = job;
                         var projName = $"{phone}_{rec.Site}_{ptype}";
@@ -387,7 +393,7 @@ public class BotRunner
 
                         lock (sync)
                         {
-                            if (!scheduled.Add(projName) || (opts.SkipDuplicates && SeleniumService.AnyProjectExists(existing, projName)))
+                            if (!scheduled.Add(projName) || Missing(projName).Length == 0)
                             {
                                 statsSkipped++; doneCount++;
                                 detailsSkipped.Add(projName + " (дубль)");
@@ -402,12 +408,11 @@ public class BotRunner
                         {
                             worker.CreateProject(phone, ptype, opts.SourceType, opts.Tag, opts.RegionNames,
                                 opts.Limit, opts.Days, rec.Site, siteUrl,
-                                Array.ConvertAll(opts.Operators, o => o.Prefix));
+                                Missing(projName));
                             lock (sync)
                             {
                                 statsCreated++; doneCount++;
                                 detailsCreated.Add(projName);
-                                existing.Add(projName);
                                 cellStatus[(rec.RowNum, ptype)] = "ok";
                                 cb.RowStatusChanged?.Invoke(rec, "ok");
                                 log($"  ✅ [окно {workerIndex + 1}] {projName}", LogLevel.Ok);
@@ -424,17 +429,15 @@ public class BotRunner
                                 UpdateProgress();
                             }
                         }
-                        catch (UnconfirmedSaveException ex)
+                        catch (UnconfirmedSaveException)
                         {
                             lock (sync)
                             {
-                                // Любое окно могло успеть отправить запрос. Новые задачи больше
-                                // не выдаём, чтобы не создавать дубли при общей деградации CRM.
-                                stopDispatch = true;
+                                retired.Add(worker);
                                 statsErrors++; doneCount++;
                                 cellStatus[(rec.RowNum, ptype)] = "unknown";
                                 detailsFailed.Add(projName + " (результат неизвестен)");
-                                log($"🛑 [окно {workerIndex + 1}] {ex.Message} Новые задачи остановлены.", LogLevel.Err);
+                                log($"⏳ Окно {workerIndex + 1} приостановлено. Проверю сохранение в CRM.", LogLevel.Warn);
                                 UpdateProgress();
                             }
                             return;
@@ -443,11 +446,11 @@ public class BotRunner
                         {
                             lock (sync)
                             {
-                                stopDispatch = true;
+                                retired.Add(worker);
                                 statsErrors++; doneCount++;
                                 cellStatus[(rec.RowNum, ptype)] = "unknown";
                                 detailsFailed.Add(projName + " (окно закрылось, результат неизвестен)");
-                                log($"🛑 Окно {workerIndex + 1} закрылось во время задачи. Новые задачи остановлены.", LogLevel.Err);
+                                log($"Окно {workerIndex + 1} закрылось. Остальные продолжают работу.", LogLevel.Warn);
                                 UpdateProgress();
                             }
                             return;
@@ -468,9 +471,12 @@ public class BotRunner
                 }, ct)).ToArray();
                 await Task.WhenAll(tasks);
 
-                if (stopDispatch)
+                var survivor = seleniumWorkers.FirstOrDefault(w => !retired.Contains(w));
+                if (survivor != null) selenium = survivor;
+                else
                 {
                     dispatchInterrupted = true;
+                    log("Все окна недоступны. Очередь остановлена.", LogLevel.Warn);
                     while (queue.TryDequeue(out var left))
                     {
                         cellStatus[(left.Rec.RowNum, left.Type)] = "skipped";
@@ -523,7 +529,7 @@ public class BotRunner
                     if (ct.IsCancellationRequested) break;
 
                     var projName = $"{phone}_{rec.Site}_{ptype}";
-                    if (!scheduled.Add(projName) || (opts.SkipDuplicates && SeleniumService.AnyProjectExists(existing, projName)))
+                    if (!scheduled.Add(projName) || Missing(projName).Length == 0)
                     {
                         log($"  ⏭ Дубль: {phone} | {rec.Site}", LogLevel.Dim);
                         statsSkipped++; doneCount++;
@@ -539,12 +545,11 @@ public class BotRunner
                         await Task.Run(() => selenium.CreateProject(
                             phone, ptype, opts.SourceType, opts.Tag, opts.RegionNames,
                             opts.Limit, opts.Days, rec.Site, siteUrl,
-                            System.Array.ConvertAll(opts.Operators, o => o.Prefix)), ct);
+                            Missing(projName)), ct);
                         swItem.Stop();
                         log($"  ✅ {projName}  ({swItem.Elapsed.TotalSeconds:F1} c)", LogLevel.Ok);
                         statsCreated++; doneCount++; anyOk = true;
                         detailsCreated.Add(projName);
-                        existing.Add(projName);
                         cellStatus[(rec.RowNum, ptype)] = "ok";
                     }
                     catch (InvalidOperationException ex) when (IsExistingPhoneRejected(ex.Message, phone))
@@ -560,7 +565,6 @@ public class BotRunner
                         statsErrors++; doneCount++; anyErr = true;
                         cellStatus[(rec.RowNum, ptype)] = "unknown";
                         detailsFailed.Add($"{projName} (результат неизвестен, повтор отключён)");
-                        existing.Add(projName);
                     }
                     catch (Exception ex) when (IsBrowserDead(ex))
                     {
@@ -698,7 +702,7 @@ public class BotRunner
                 .Where(j => !string.IsNullOrEmpty(j.Phone) &&
                             cellStatus.GetValueOrDefault((j.Rec.RowNum, j.Type)) == "unknown")
                 .ToList();
-            if (uncertainJobs.Count > 0 && !ct.IsCancellationRequested && !browserClosed)
+            if (!dispatchInterrupted && uncertainJobs.Count > 0 && !ct.IsCancellationRequested && !browserClosed)
             {
                 log(SEP, LogLevel.Dim);
                 log($"🔎 Проверяю {uncertainJobs.Count} неопределённых перед безопасной добивкой...", LogLevel.Bold);
@@ -783,7 +787,10 @@ public class BotRunner
             cb.StatusTextChanged?.Invoke($"{outcome}. Создано {statsCreated}  ⏱ {elapsed / 60:00}:{elapsed % 60:00}");
             cb.ProgressChanged?.Invoke(Math.Max(0, doneCount - uncertain), totalProjects);
 
+            if ((interrupted || statsErrors > 0) && visualQueue != null)
+                log("↩ Очередь сохранена. При следующем запуске выберите продолжение.", LogLevel.Info);
             if (interrupted) return;
+            if (statsErrors == 0 && doneCount >= totalProjects) visualQueue?.Finish();
             if (statsErrors > 0) App.Sound.PlayError();
             else App.Sound.PlayDone();
         }
@@ -1005,9 +1012,7 @@ public class BotRunner
             {
                 await EnsureVerifyBrowserAsync(token);
                 return await Task.Run(() => verifyBrowser!.FindExistingProjectNames(opts.SiteUrl, requested, token), token);
-            }, ex => ex is OpenQA.Selenium.WebDriverException or System.Text.Json.JsonException ||
-                     ex.Message.Contains("HTTP 5") || ex.Message.Contains("HTTP 0") ||
-                     ex.Message.Contains("HTTP 429") || ex.Message.Contains("Пустой ответ"),
+            }, ex => ex is TimeoutException or OpenQA.Selenium.WebDriverException,
             (delay, ex) =>
             {
                 log($"⏳ CRM не ответила на сверку. Повторю проверку через {delay} с.", LogLevel.Warn);
@@ -1113,6 +1118,7 @@ public class BotRunner
                 }
             }
 
+            journal = RunJournal.SaveQueue(opts, workRecs, true);
             // ── Автоопределение кабинета + точечная проверка дублей ──────
             // Не вызываем gck_projects: на больших кабинетах он собирает весь
             // массив и падает по памяти/502. CRM уже умеет искать точные имена.
@@ -1153,6 +1159,8 @@ public class BotRunner
                 var ignored = opts.Operators.Select(o => o.Prefix)
                     .Where(p => !available.Contains(p)).ToArray();
                 log($"   Использую: {string.Join(", ", effectiveOperators.Select(o => o.Prefix))}", LogLevel.Ok);
+                if (ignored.Length > 0 && opts.ResumeFrom != null)
+                    throw new InvalidOperationException("Состав операторов изменился. Очередь сохранена.");
                 if (ignored.Length > 0)
                     log($"   ℹ Недоступные в этом кабинете операторы пропущены: {string.Join(", ", ignored)}", LogLevel.Warn);
             }
@@ -1178,6 +1186,13 @@ public class BotRunner
                             effectiveOperators.Select(o => $"{o.Prefix}_{n}")));
                     });
                     snapshot = await VerifyExactlyInBrowserAsync(exactNames, ct);
+                    if (opts.ResumeFrom != null)
+                    {
+                        await Task.Delay(3000, ct);
+                        var second = await VerifyExactlyInBrowserAsync(exactNames.Where(n => !snapshot.FullNames.Contains(n)), ct);
+                        snapshot.FullNames.UnionWith(second.FullNames);
+                        snapshot.BaseNames.UnionWith(second.BaseNames);
+                    }
                     log($"✅ Точечная проверка дублей: найдено {snapshot.FullNames.Count}", LogLevel.Ok);
                 }
                 catch (Exception ex)
@@ -1250,7 +1265,7 @@ public class BotRunner
 
             if (pending.Count == 0)
             {
-                if (opts.ResumeFrom != null) RunJournal.Discard();
+
                 log("✅ Создавать нечего — всё уже существует или сделано в прошлом прогоне.", LogLevel.Ok);
                 completed = true;
                 return;
@@ -1267,12 +1282,8 @@ public class BotRunner
             log($"🚀 СТАРТ · API режим · операторы: {opsSummary}", LogLevel.Bold);
             log($"   {workRecs.Count} строк · {pending.Count} проектов к созданию · пропущено дублей: {statsSkipped}", LogLevel.Info);
             log($"   Тег: {opts.Tag} · Лимит: {opts.Limit} ({perOpLimit}/оп.) · {Constants.SourceDisplay(opts.SourceType)}", LogLevel.Dim);
-            log($"   ⚡ Параллельно: {res.MaxParallel} · попыток: {res.MaxAttempts} · таймаут: {res.AttemptTimeoutSec} c", LogLevel.Dim);
+            log($"   ⚡ Предел параллельных запросов: {res.MaxParallel} · попыток: {res.MaxAttempts} · таймаут: {res.AttemptTimeoutSec} c", LogLevel.Dim);
             log(SEP, LogLevel.Dim);
-
-            journal = RunJournal.Start(opts.SheetUrl ?? "", opts.Tag ?? "", pending.Count);
-
-            if (!journal.CanResume) log("Журнал недоступен. При закрытии программы продолжение может быть недоступно.", LogLevel.Warn);
 
             ProjectCreateRequest Build(ApiJob j) => new()
             {
@@ -1308,7 +1319,7 @@ public class BotRunner
                 int ok = Volatile.Read(ref cntOk), err = Volatile.Read(ref cntErr);
 
                 cb.StatsChanged?.Invoke(ok, statsSkipped, 0);
-                cb.ProgressChanged?.Invoke(done, total);
+                cb.ProgressChanged?.Invoke(ok, total);
                 cb.RowStatusChanged?.Invoke(j.Rec, "active");
 
                 if (done % 25 == 0 || done == total)
@@ -1318,7 +1329,8 @@ public class BotRunner
                 }
 
                 int e2 = (int)sw.Elapsed.TotalSeconds;
-                cb.StatusTextChanged?.Invoke($"⏳ Создаю... {done}/{total}  ⏱ {e2 / 60:00}:{e2 % 60:00}");
+                if (!throttle.IsOpen)
+                    cb.StatusTextChanged?.Invoke($"Создаю {done}/{total} · до {throttle.CurrentLimit} одновременно · на проверке {err} · {e2 / 60:00}:{e2 % 60:00}");
             }
 
             // ── Фаза 1: параллельное создание ────────────────────────────
@@ -1455,11 +1467,10 @@ public class BotRunner
                 log(title, LogLevel.Info);
                 cb.StatusTextChanged?.Invoke("🔍 Проверка результатов...");
 
-                // Отдельный токен: сверка нужна даже когда пользователь нажал Стоп.
-                // Отдельный токен со своим бюджетом: сверка обязана отработать
-                // даже когда пользователь уже нажал Стоп — иначе "непонятные"
-                // проекты так и останутся неразобранными.
-                using var verifyCts = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+                // После остановки оставляем время на подтверждение отправленных запросов.
+                int seconds = ct.IsCancellationRequested ? 90 : Math.Clamp(90 + 15 * (needCheck.Count / 20), 90, 1800);
+                using var verifyCts = new CancellationTokenSource(TimeSpan.FromSeconds(seconds));
+                using var stopRegistration = ct.Register(() => verifyCts.CancelAfter(TimeSpan.FromSeconds(90)));
                 var vct = verifyCts.Token;
 
                 ExistingProjectsSnapshot verify;
@@ -1528,7 +1539,7 @@ public class BotRunner
                 log($"⚠ Ошибка при завершении: {ex.Message}", LogLevel.Err);
             }
 
-            if (completed) journal?.Finish();
+            if (completed && jobs.All(j => j.State is "ok" or "dup")) journal?.Finish();
             journal?.Dispose();
             throttle?.Dispose();
             verifyBrowser?.Quit();
@@ -1628,8 +1639,8 @@ public class BotRunner
             log($"{summary}  ⏱ {elapsed / 60:00}:{elapsed % 60:00}", LogLevel.Bold);
             log(SEP, LogLevel.Dim);
 
-            if (!completed && res.ResumeEnabled && journal?.CanResume == true)
-                log("↩ Прогон не доведён до конца. При следующем запуске предложу продолжить с этого места.",
+            if ((!completed || failed > 0) && res.ResumeEnabled && journal?.CanResume == true)
+                log("↩ Очередь сохранена. При следующем запуске можно сверить её с CRM и продолжить.",
                     LogLevel.Warn);
 
             cb.StatsChanged?.Invoke(created, statsSkipped, failed);
@@ -1668,7 +1679,7 @@ public class BotRunner
         return jobs.Any(j => j.State == "ok") ? "yellow" : "";
     }
 
-    private static IEnumerable<PhoneRecord> ApplyRange(IEnumerable<PhoneRecord> records, BotRunOptions opts)
+    internal static IEnumerable<PhoneRecord> ApplyRange(IEnumerable<PhoneRecord> records, BotRunOptions opts)
         => records.Where(r => r.RowNum >= Math.Max(1, opts.RangeFrom)
                               && (!opts.RangeTo.HasValue || r.RowNum <= opts.RangeTo.Value));
 
