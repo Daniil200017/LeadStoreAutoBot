@@ -90,37 +90,29 @@ public static class ApiSelfTest
         await batch.RunAsync("token", jobs, Build, throttle, pauseGate,
                              _ => Interlocked.Increment(ref doneCount), ct);
 
-        // Фаза сверки — как в боевом коде
         var pass1 = jobs.Count(j => j.State == "ok");
-        var needCheck = jobs.Where(j => j.State is "err" or "unknown" or "skipped").ToList();
-        if (needCheck.Count > 0)
-        {
-            var verify = await sim.GetExistingProjectsAsync("token", 5, 30, null, ct);
-            foreach (var j in needCheck)
-                if (verify.FullNames.Contains(j.FullName)) j.State = "ok";
-        }
-
-        var stillMissing = jobs.Where(j => j.State != "ok").ToList();
-        if (stillMissing.Count > 0 && !throttle.GaveUp)
-        {
-            foreach (var j in stillMissing) { j.State = ""; j.Error = null; }
-            await batch.RunAsync("token", stillMissing, Build, throttle, pauseGate, _ => { }, ct);
-
-            var verify2 = await sim.GetExistingProjectsAsync("token", 5, 30, null, ct);
-            foreach (var j in stillMissing.Where(j => j.State != "ok"))
-                if (verify2.FullNames.Contains(j.FullName)) j.State = "ok";
-        }
+        await ApiRecovery.RunAsync(jobs, res.MaxAttempts, throttle,
+            async (_, _) =>
+            {
+                var verify = await ApiRecovery.ReadAsync(
+                    () => sim.GetExistingProjectsAsync("token", 1, 30, null, ct),
+                    _ => true, (seconds, _) => Log($"Повтор сверки через {seconds} с"), ct);
+                foreach (var j in jobs.Where(j => j.State == "unknown"))
+                    if (verify.FullNames.Contains(j.FullName)) j.State = "ok";
+                return true;
+            },
+            retry => batch.RunAsync("token", retry, Build, throttle, pauseGate, _ => { }, ct), ct);
 
         sw.Stop();
 
         // ── Проверки ─────────────────────────────────────────────────────
-        var final = await sim.GetExistingProjectsAsync("token", 8, 30, null, ct);
+        var final = await sim.GetExistingProjectsAsync("token", 40, 30, null, ct);
         var claimedOk = jobs.Where(j => j.State == "ok").Select(j => j.FullName).ToHashSet();
         var reallyOnServer = final.FullNames;
 
         var phantom = claimedOk.Except(reallyOnServer).ToList();          // придумали
         var lost    = reallyOnServer.Except(claimedOk).ToList();          // потеряли
-        var dupes   = sim.Created.Count - sim.Created.Keys.Distinct().Count();
+        var dupes   = sim.DuplicateCount;
 
         Log("");
         Log("══════════════ ИТОГ ══════════════");
@@ -133,6 +125,8 @@ public static class ApiSelfTest
         Log("");
         Log($"Заданий всего:            {jobs.Count}");
         Log($"Создано после фазы 1:     {pass1}");
+        Log($"Не подтверждено:          {jobs.Count(j => j.State == "unknown")}");
+        Log($"Отклонено по данным:      {jobs.Count(j => j.State == "err")}");
         Log($"Засчитано ok в итоге:     {claimedOk.Count}");
         Log($"Реально на сервере:       {reallyOnServer.Count}");
         Log("");
@@ -144,9 +138,12 @@ public static class ApiSelfTest
         Log($"[{(claimedOk.Count == jobs.Count ? "OK  " : "ВНИМ")}] Доведено до конца: " +
             $"{claimedOk.Count}/{jobs.Count}" + (throttle.GaveUp ? " (сервис не поднялся)" : ""));
 
-        bool pass = phantom.Count == 0 && lost.Count == 0 && dupes == 0;
+        bool pass = phantom.Count == 0 && lost.Count == 0 && dupes == 0 && doneCount == jobs.Count
+            && (!healthy || claimedOk.Count == jobs.Count) && !throttle.GaveUp;
         Log("");
-        Log(pass ? "РЕЗУЛЬТАТ: ВСЁ СОШЛОСЬ ✅" : "РЕЗУЛЬТАТ: ЕСТЬ РАСХОЖДЕНИЯ ❌");
+        Log(!pass ? "РЕЗУЛЬТАТ: ЕСТЬ РАСХОЖДЕНИЯ ❌" :
+            claimedOk.Count == jobs.Count ? "РЕЗУЛЬТАТ: ВСЁ СОШЛОСЬ ✅" :
+            "РЕЗУЛЬТАТ: сверка совпала, есть незавершённые или отклонённые карточки");
 
         return sb.ToString();
     }
@@ -198,7 +195,8 @@ public static class ApiSelfTest
         };
 
         // Журнал: пишем как в бою, чтобы проверить что он переживает обрыв
-        using var journal = RunJournal.Start("selftest-sheet", "selftest-tag", jobs.Count);
+        var testPath = System.IO.Path.GetTempFileName();
+        using var journal = RunJournal.Start("selftest-sheet", "selftest-tag", jobs.Count, path: testPath);
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
         _ = Task.Run(async () => { await Task.Delay(2500); cts.Cancel(); });
@@ -212,7 +210,7 @@ public static class ApiSelfTest
         sw.Stop();
 
         // Сверка после Стопа — своим токеном, как в боевом коде
-        var verify = await sim.GetExistingProjectsAsync("token", 8, 30, null, CancellationToken.None);
+        var verify = await sim.GetExistingProjectsAsync("token", 40, 30, null, CancellationToken.None);
         foreach (var j in jobs.Where(j => j.State is "err" or "unknown"))
             if (verify.FullNames.Contains(j.FullName)) j.State = "ok";
 
@@ -223,7 +221,7 @@ public static class ApiSelfTest
 
         // Журнал должен уметь отдать прерванный прогон
         journal.Dispose();
-        var unfinished = RunJournal.FindUnfinished();
+        var unfinished = RunJournal.FindUnfinished(testPath);
 
         Log("");
         Log("══════════ СЦЕНАРИЙ «СТОП ПОСРЕДИ ПРОГОНА» ══════════");
@@ -243,7 +241,7 @@ public static class ApiSelfTest
         Log("");
         Log(pass ? "РЕЗУЛЬТАТ: СТОП ОТРАБОТАЛ ЧИСТО ✅" : "РЕЗУЛЬТАТ: ПРОБЛЕМА СО СТОПОМ ❌");
 
-        RunJournal.Discard();
+        System.IO.File.Delete(testPath);
         return sb.ToString();
     }
 }

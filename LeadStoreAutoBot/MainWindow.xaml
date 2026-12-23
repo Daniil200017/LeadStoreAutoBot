@@ -81,7 +81,7 @@
             <Grid>
                 <TextBlock Style="{StaticResource MutedText}"
                            Text="{Binding StatusText}" HorizontalAlignment="Left"/>
-                <TextBlock Style="{StaticResource MutedText}" Text="v2.0  •  C# / WPF / .NET 9"
+                <TextBlock Style="{StaticResource MutedText}" x:Name="VersionText"
                            HorizontalAlignment="Right"/>
             </Grid>
         </Border>

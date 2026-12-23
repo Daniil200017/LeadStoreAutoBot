@@ -20,6 +20,8 @@ public partial class App : Application
 
     public static Models.BotConfig CurrentConfig { get; private set; } = new();
 
+    private bool _configLoaded;
+
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
@@ -51,6 +53,7 @@ public partial class App : Application
         }
 
         CurrentConfig = Config.Load();
+        _configLoaded = true;
         Theme.Apply(CurrentConfig.Theme, CurrentConfig.Accent);
 
         Log.Log($"Загружен конфиг: theme={CurrentConfig.Theme}, accent={CurrentConfig.Accent}", LogLevel.Dim);
@@ -94,6 +97,7 @@ public partial class App : Application
             System.Threading.Tasks.Task<string> task = arg.ToLowerInvariant() switch
             {
                 // Сценарий «Стоп посреди прогона»
+                "regression" => System.Threading.Tasks.Task.Run(Services.ApiRegressionTests.RunAsync),
                 "stop"   => System.Threading.Tasks.Task.Run(() => Services.ApiSelfTest.RunCancelScenarioAsync()),
                 // Замер скорости: как работал старый код (последовательно, пауза 500 мс, таймаут 40 с)
                 "legacy" => System.Threading.Tasks.Task.Run(() => Services.ApiSelfTest.RunAsync(
@@ -233,7 +237,7 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
-        Config.Save(CurrentConfig);
+        if (_configLoaded) Config.Save(CurrentConfig);
         base.OnExit(e);
     }
 }

@@ -24,6 +24,7 @@ public sealed class RunJournal : IDisposable
     private readonly StreamWriter? _w;
 
     public string RunId { get; }
+    public bool CanResume => _w != null;
 
     private static readonly JsonSerializerOptions Json = new()
     {
@@ -40,13 +41,13 @@ public sealed class RunJournal : IDisposable
     /// Начинает новый журнал. Предыдущий (завершённый) затирается — файл не растёт бесконечно.
     /// Любая ошибка записи не фатальна: журнал полезен, но прогон без него тоже поедет.
     /// </summary>
-    public static RunJournal Start(string sheet, string tag, int total)
+    public static RunJournal Start(string sheet, string tag, int total, string? path = null)
     {
         var runId = Guid.NewGuid().ToString("N")[..12];
         StreamWriter? w = null;
         try
         {
-            w = new StreamWriter(AppPaths.RunJournalPath, append: false, new UTF8Encoding(false))
+            w = new StreamWriter(path ?? AppPaths.RunJournalPath, append: false, new UTF8Encoding(false))
             {
                 AutoFlush = true,
             };
@@ -98,18 +99,19 @@ public sealed class RunJournal : IDisposable
     /// Ищет незавершённый прогон. Возвращает null если журнала нет,
     /// он битый или последний прогон закончился штатно.
     /// </summary>
-    public static Unfinished? FindUnfinished()
+    public static Unfinished? FindUnfinished(string? path = null)
     {
+        path ??= AppPaths.RunJournalPath;
         try
         {
-            if (!File.Exists(AppPaths.RunJournalPath)) return null;
+            if (!File.Exists(path)) return null;
 
             string runId = "", sheet = "", tag = "";
             DateTime started = default;
             bool open = false;
             var done = new Dictionary<string, string>(StringComparer.Ordinal);
 
-            foreach (var raw in File.ReadLines(AppPaths.RunJournalPath))
+            foreach (var raw in File.ReadLines(path))
             {
                 if (string.IsNullOrWhiteSpace(raw)) continue;
                 JsonElement e;

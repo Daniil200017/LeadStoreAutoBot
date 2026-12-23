@@ -11,7 +11,7 @@ public enum ApiResultKind
     /// <summary>Сервер ответил и осмысленно отказал (кривые данные, нет прав). Повторять бессмысленно.</summary>
     Rejected,
 
-    /// <summary>Временный сбой: 5xx, 429, обрыв соединения, HTML-заглушка nginx. Повторяем.</summary>
+    /// <summary>Явный временный отказ (например 429) или сбой запроса чтения.</summary>
     Retryable,
 
     /// <summary>
@@ -34,6 +34,8 @@ public readonly record struct ApiCallResult(ApiResultKind Kind, JsonElement? Res
 
     /// <summary>Сбой, который стоит засчитать предохранителю как «сервису плохо».</summary>
     public bool IsServiceTrouble => Kind is ApiResultKind.Retryable or ApiResultKind.Unknown;
+
+    public TimeSpan? RetryAfter { get; init; }
 
     public static ApiCallResult Ok(JsonElement? result)   => new(ApiResultKind.Success,   result, null);
     public static ApiCallResult Reject(string? e)         => new(ApiResultKind.Rejected,  null,   e);

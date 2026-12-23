@@ -28,7 +28,8 @@ public sealed class ApiThrottle : IDisposable
     private readonly object _sync = new();
 
     private TaskCompletionSource<bool>? _breaker;   // не null → предохранитель разомкнут
-    private Task? _healer;
+    private readonly CancellationTokenSource _lifetime = new();
+    private long _retryAfterTicks;
     private long _lastStartTicks;
     private int _consecutiveFailures;
     private int _extraDelayMs;
@@ -63,7 +64,6 @@ public sealed class ApiThrottle : IDisposable
     /// </summary>
     public async Task<bool> WaitTurnAsync(CancellationToken ct)
     {
-        // 1. Предохранитель. Ждём столько, сколько нужно — прогон не падает, а стоит.
         while (true)
         {
             Task? wait;
@@ -72,31 +72,44 @@ public sealed class ApiThrottle : IDisposable
                 if (GaveUp) return false;
                 wait = _breaker?.Task;
             }
-            if (wait == null) break;
-            await wait.WaitAsync(ct).ConfigureAwait(false);
-        }
+            if (wait != null)
+            {
+                await wait.WaitAsync(ct).ConfigureAwait(false);
+                continue;
+            }
 
-        await _slots.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            // 2. Общий ритм — чтобы N потоков не стартовали залпом.
-            await _pace.WaitAsync(ct).ConfigureAwait(false);
+            await _slots.WaitAsync(ct).ConfigureAwait(false);
+            bool granted = false;
             try
             {
-                int gap = _o.MinIntervalMs + Volatile.Read(ref _extraDelayMs);
-                long since = Environment.TickCount64 - _lastStartTicks;
-                if (gap > 0 && since < gap)
-                    await Task.Delay((int)(gap - since), ct).ConfigureAwait(false);
-                _lastStartTicks = Environment.TickCount64;
+                await _pace.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    // Пока поток ждал своей очереди, другой мог получить 429 или открыть предохранитель.
+                    while (true)
+                    {
+                        long delay;
+                        lock (_sync)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            if (GaveUp) return false;
+                            if (_breaker != null) break;
+                            long now = Environment.TickCount64;
+                            delay = Math.Max(_retryAfterTicks, _lastStartTicks + _o.MinIntervalMs + _extraDelayMs) - now;
+                            if (delay <= 0)
+                            {
+                                _lastStartTicks = now;
+                                granted = true;
+                                return true;
+                            }
+                        }
+                        await Task.Delay((int)Math.Min(delay, 1000), ct).ConfigureAwait(false);
+                    }
+                }
+                finally { _pace.Release(); }
             }
-            finally { _pace.Release(); }
+            finally { if (!granted) _slots.Release(); }
         }
-        catch
-        {
-            _slots.Release();   // не оставляем слот занятым, если отменили на паузе ритма
-            throw;
-        }
-        return true;
     }
 
     public void Release() => _slots.Release();
@@ -104,49 +117,66 @@ public sealed class ApiThrottle : IDisposable
     /// <summary>Запрос прошёл — сбрасываем счётчик отказов и потихоньку разгоняемся обратно.</summary>
     public void ReportSuccess()
     {
-        lock (_sync) _consecutiveFailures = 0;
-        int cur = Volatile.Read(ref _extraDelayMs);
-        if (cur > 0) Volatile.Write(ref _extraDelayMs, cur > 50 ? (int)(cur * 0.7) : 0);
-    }
-
-    /// <summary>
-    /// Сетевой/серверный сбой. Притормаживаем общий ритм, а при серии отказов
-    /// размыкаем предохранитель.
-    /// </summary>
-    public void ReportServiceFailure(string reason, CancellationToken ct)
-    {
-        int cur = Volatile.Read(ref _extraDelayMs);
-        Volatile.Write(ref _extraDelayMs, Math.Min(cur * 2 + 100, 3000));
-
         lock (_sync)
         {
-            _consecutiveFailures++;
-            if (_consecutiveFailures < _o.BreakerFailures || _breaker != null || GaveUp) return;
+            _consecutiveFailures = 0;
+            _extraDelayMs = _extraDelayMs > 50 ? (int)(_extraDelayMs * 0.7) : 0;
+        }
+    }
 
+    public void ReportServiceFailure(string reason, CancellationToken ct, TimeSpan? retryAfter = null)
+    {
+        lock (_sync)
+        {
+            if (ct.IsCancellationRequested || GaveUp) return;
+            _extraDelayMs = Math.Min(_extraDelayMs * 2 + 100, 3000);
+            if (retryAfter is { } delay && delay > TimeSpan.Zero)
+            {
+                if (_o.BreakerMaxWaitMin > 0 && delay > TimeSpan.FromMinutes(_o.BreakerMaxWaitMin))
+                {
+                    GaveUp = true;
+                    CloseBreaker();
+                    _log("Пауза, запрошенная API, превышает лимит ожидания. Очередь остановлена.", LogLevel.Warn);
+                    return;
+                }
+                _retryAfterTicks = Math.Max(_retryAfterTicks, Environment.TickCount64 + (long)delay.TotalMilliseconds);
+            }
+            if (++_consecutiveFailures < _o.BreakerFailures || _breaker != null) return;
             _breaker = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             BreakerTrips++;
         }
-
-        _log($"⛔ Сервис не отвечает ({reason}). {_o.BreakerFailures} отказов подряд — " +
-             $"встаю на паузу и жду восстановления. Ничего не потеряно.", LogLevel.Err);
-        _status?.Invoke("⛔ Сервис недоступен, жду...");
-        _healer = Task.Run(() => HealAsync(ct), CancellationToken.None);
+        var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _lifetime.Token);
+        _ = HealAsync(linked);
+        _log($"⏳ CRM временно недоступна ({reason}). Жду восстановления, затем продолжу.", LogLevel.Warn);
+        _status?.Invoke("⏳ Жду восстановления CRM...");
     }
 
     /// <summary>Ошибка не сетевая (сервер осмысленно отказал) — предохранителя не касается.</summary>
     public void ReportRejected() { lock (_sync) _consecutiveFailures = 0; }
 
-    private async Task HealAsync(CancellationToken ct)
+    private async Task HealAsync(CancellationTokenSource linked)
     {
+        using var lifetime = linked;
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(linked.Token);
+        if (_o.BreakerMaxWaitMin > 0) budget.CancelAfter(TimeSpan.FromMinutes(_o.BreakerMaxWaitMin));
+        var ct = budget.Token;
         var started = DateTime.UtcNow;
         int delaySec = _o.BreakerCooldownSec;
 
         try
         {
-            while (!ct.IsCancellationRequested)
+            while (true)
             {
                 _log($"   ⏳ Проверю сервис через {delaySec} c...", LogLevel.Dim);
                 await Task.Delay(TimeSpan.FromSeconds(delaySec), ct).ConfigureAwait(false);
+
+                long remaining;
+                lock (_sync) remaining = _retryAfterTicks - Environment.TickCount64;
+                while (remaining > 0)
+                {
+                    await Task.Delay((int)Math.Min(remaining, 300000), ct).ConfigureAwait(false);
+                    lock (_sync) remaining = _retryAfterTicks - Environment.TickCount64;
+                }
 
                 bool alive;
                 try { alive = await _probe(ct).ConfigureAwait(false); }
@@ -155,6 +185,7 @@ public sealed class ApiThrottle : IDisposable
 
                 var waited = (int)(DateTime.UtcNow - started).TotalSeconds;
 
+                ct.ThrowIfCancellationRequested();
                 if (alive)
                 {
                     StalledSeconds += waited;
@@ -166,21 +197,19 @@ public sealed class ApiThrottle : IDisposable
                     return;
                 }
 
-                if (_o.BreakerMaxWaitMin > 0 &&
-                    (DateTime.UtcNow - started).TotalMinutes >= _o.BreakerMaxWaitMin)
-                {
-                    StalledSeconds += waited;
-                    lock (_sync) GaveUp = true;
-                    CloseBreaker();
-                    _log($"🛑 Сервис не поднялся за {_o.BreakerMaxWaitMin} мин. Останавливаю прогон — " +
-                         $"всё, что успели создать, сохранено в историю и в таблицу.", LogLevel.Err);
-                    return;
-                }
-
                 delaySec = Math.Min(delaySec * 2, 300);
             }
         }
-        catch (OperationCanceledException) { CloseBreaker(); }
+        catch (OperationCanceledException)
+        {
+            if (!linked.IsCancellationRequested)
+            {
+                lock (_sync) GaveUp = true;
+                StalledSeconds += (int)(DateTime.UtcNow - started).TotalSeconds;
+                _log("Истёк лимит ожидания CRM. Останавливаю очередь.", LogLevel.Warn);
+            }
+            CloseBreaker();
+        }
     }
 
     private void CloseBreaker()
@@ -197,6 +226,8 @@ public sealed class ApiThrottle : IDisposable
 
     public void Dispose()
     {
+        _lifetime.Cancel();
+        _lifetime.Dispose();
         CloseBreaker();
         _slots.Dispose();
         _pace.Dispose();

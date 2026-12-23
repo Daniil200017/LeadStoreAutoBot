@@ -15,7 +15,7 @@ public sealed class FatalApiException : Exception
 ///
 /// Правила, ради которых всё затевалось:
 ///  • одновременно летит N запросов (настройка), а не один — отсюда ускорение;
-///  • повторяемые сбои (5xx, обрыв, «сервер занят») перевыпускаются с растущей паузой;
+///  • явные временные отказы (429, «сервер занят») перевыпускаются с растущей паузой;
 ///  • ТАЙМАУТ НЕ СЧИТАЕТСЯ НИ УСПЕХОМ, НИ ОШИБКОЙ — помечается unknown и разбирается
 ///    сверкой с сервером. Повторять его сразу нельзя: запрос мог дойти, будет дубль;
 ///  • пока сервис лежит, задания не сгорают — они ждут на предохранителе;
@@ -54,78 +54,86 @@ public sealed class ApiBatchRunner
 
         string? fatal = null;
 
-        var tasks = new Task[workers];
-        for (int i = 0; i < workers; i++)
+        // Один настоящий запрос проверяет право записи. При 403 остальные не стартуют.
+        // Отмена ожиданий не обрывает уже отправленные запросы при отказе доступа.
+        using var waiting = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        async Task WorkerAsync(bool firstOnly)
         {
-            tasks[i] = Task.Run(async () =>
+            while (!waiting.IsCancellationRequested && !throttle.GaveUp && queue.TryDequeue(out var job))
             {
-                while (true)
+                try
                 {
-                    if (ct.IsCancellationRequested) return;
-                    if (Volatile.Read(ref fatal) != null) return;
-                    if (throttle.GaveUp) return;
-                    if (!queue.TryDequeue(out var job)) return;
-
-                    // Пауза пользователя. Блокирующее ожидание внутри воркера — как и раньше.
-                    pauseGate.Wait(ct);
-                    if (ct.IsCancellationRequested) return;
-
-                    try
-                    {
-                        await ProcessAsync(token, job, buildRequest, throttle, ct).ConfigureAwait(false);
-                    }
-                    catch (FatalApiException fx)
-                    {
-                        Interlocked.CompareExchange(ref fatal, fx.Message, null);
-                        job.State = "err";
-                        job.Error = fx.Message;
-                        onJobDone(job);
-                        return;
-                    }
-                    catch (OperationCanceledException) { return; }
-                    catch (Exception ex)
-                    {
-                        // Ни одна неожиданная ошибка не должна убивать воркер и терять очередь.
-                        job.State = "err";
-                        job.Error = $"{ex.GetType().Name}: {ex.Message}";
-                    }
-
-                    onJobDone(job);
+                    await ProcessAsync(token, job, buildRequest, throttle, pauseGate, waiting.Token, ct)
+                        .ConfigureAwait(false);
                 }
-            }, CancellationToken.None);
+                catch (FatalApiException fx)
+                {
+                    Interlocked.CompareExchange(ref fatal, fx.Message, null);
+                    waiting.Cancel();
+                    job.State = "err";
+                    job.Error = fx.Message;
+                }
+                catch (OperationCanceledException) when (waiting.IsCancellationRequested) { return; }
+                catch (Exception ex)
+                {
+                    job.State = "err";
+                    job.Error = $"{ex.GetType().Name}: {ex.Message}";
+                }
+                onJobDone(job);
+                if (firstOnly) return;
+            }
         }
 
-        await Task.WhenAll(tasks).ConfigureAwait(false);
+        await Task.Run(() => WorkerAsync(true)).ConfigureAwait(false);
+        if (!waiting.IsCancellationRequested && !throttle.GaveUp && !queue.IsEmpty)
+            await Task.WhenAll(Enumerable.Range(0, workers)
+                .Select(_ => Task.Run(() => WorkerAsync(false)))).ConfigureAwait(false);
 
-        if (Volatile.Read(ref fatal) is { } f) throw new FatalApiException(f);
+        if (fatal != null) throw new FatalApiException(fatal);
     }
 
     private async Task ProcessAsync(string token, ApiJob job,
                                     Func<ApiJob, ProjectCreateRequest> buildRequest,
-                                    ApiThrottle throttle, CancellationToken ct)
+                                    ApiThrottle throttle, ManualResetEventSlim pauseGate,
+                                    CancellationToken waiting, CancellationToken ct)
     {
-        for (int attempt = 1; attempt <= _o.MaxAttempts; attempt++)
+        var request = buildRequest(job);
+        for (int attempt = job.Attempts + 1; attempt <= _o.MaxAttempts; attempt++)
         {
-            job.Attempts = attempt;
-
-            if (!await throttle.WaitTurnAsync(ct).ConfigureAwait(false))
-            {
-                // Сервис так и не поднялся — задание не трогали, отметим и выйдем.
-                job.State = "skipped";
-                job.Error = "сервис недоступен";
-                return;
-            }
-
-            var request = buildRequest(job);
             ApiCallResult r;
-            try
+            while (true)
             {
-                r = await _api.CreateProjectAsync(token, request, _o.AttemptTimeoutSec, ct)
-                              .ConfigureAwait(false);
-            }
-            finally
-            {
-                throttle.Release();
+                pauseGate.Wait(waiting);
+                if (!await throttle.WaitTurnAsync(waiting).ConfigureAwait(false))
+                {
+                    job.State = "skipped";
+                    job.Error = "сервис недоступен";
+                    return;
+                }
+                try
+                {
+                    waiting.ThrowIfCancellationRequested();
+                    if (!pauseGate.IsSet || throttle.IsOpen || throttle.GaveUp) continue;
+                    job.Attempts = attempt;
+                    try
+                    {
+                        r = await _api.CreateProjectAsync(token, request, _o.AttemptTimeoutSec, ct)
+                                      .ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        r = ApiCallResult.Timeout("Отправка прервана, сохранение требует сверки");
+                    }
+                    catch (Exception ex) when (ex is not FatalApiException)
+                    {
+                        r = ApiCallResult.Timeout($"Связь прервалась ({ex.GetType().Name})");
+                    }
+                    if (r.Kind == ApiResultKind.Fatal) throw new FatalApiException(r.Error);
+                    if (r.Kind is ApiResultKind.Unknown or ApiResultKind.Retryable)
+                        throttle.ReportServiceFailure(r.Error ?? "сбой", ct, r.RetryAfter);
+                    break;
+                }
+                finally { throttle.Release(); }
             }
 
             switch (r.Kind)
@@ -143,26 +151,21 @@ public sealed class ApiBatchRunner
                     job.Error = r.Error;
                     return;
 
-                case ApiResultKind.Fatal:
-                    throw new FatalApiException(r.Error);
-
                 case ApiResultKind.Unknown:
                     // Таймаут. Могло создаться, могло нет — решит сверка.
-                    throttle.ReportServiceFailure(r.Error ?? "таймаут", ct);
                     job.State = "unknown";
                     job.Error = r.Error;
                     return;
 
                 case ApiResultKind.Retryable:
                 default:
-                    throttle.ReportServiceFailure(r.Error ?? "сбой", ct);
-                    if (attempt >= _o.MaxAttempts)
+                    if (attempt >= _o.MaxAttempts || throttle.GaveUp)
                     {
-                        job.State = "err";
+                        job.State = "skipped";
                         job.Error = r.Error;
                         return;
                     }
-                    await Task.Delay(BackoffMs(attempt), ct).ConfigureAwait(false);
+                    await Task.Delay(BackoffMs(attempt), waiting).ConfigureAwait(false);
                     continue;
             }
         }

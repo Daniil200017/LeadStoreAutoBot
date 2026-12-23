@@ -481,6 +481,11 @@ public partial class MainViewModel : ViewModelBase
     [RelayCommand]
     private async Task LoadFromSheetsAsync()
     {
+        if (IsRunning || App.Bot.IsRunning)
+        {
+            App.Log.Log("Дождитесь окончания прогона перед загрузкой другой таблицы.", LogLevel.Warn);
+            return;
+        }
         if (UseManualTable)
         {
             App.Log.Log("Включён режим ручной таблицы — загрузка из Sheets отключена.", LogLevel.Warn);
@@ -635,6 +640,11 @@ public partial class MainViewModel : ViewModelBase
     [RelayCommand]
     private async Task StartAsync()
     {
+        if (IsLoadingSheet)
+        {
+            App.Log.Log("Ещё загружаю таблицу. Запустите после загрузки.", LogLevel.Warn);
+            return;
+        }
         if (App.Bot.IsRunning)
         {
             App.Log.Log("Бот уже запущен.", LogLevel.Warn);
@@ -683,7 +693,7 @@ public partial class MainViewModel : ViewModelBase
         if (UseApiMode && _cfg.ApiResume)
         {
             var prev = RunJournal.FindUnfinished();
-            if (prev != null && prev.Done.Count > 0)
+            if (prev != null)
             {
                 int already = prev.Done.Count(kv => kv.Value == "ok");
                 var nl = Environment.NewLine;
@@ -691,7 +701,7 @@ public partial class MainViewModel : ViewModelBase
                     $"Найден незавершённый прогон от {prev.Started:dd.MM.yyyy HH:mm}." + nl +
                     $"В нём уже создано проектов: {already}." + nl + nl +
                     "Продолжить с места остановки?" + nl + nl +
-                    "«Нет» — начать заново (созданное всё равно отсеется как дубли).",
+                    "«Да» — сверить текущие строки с CRM. «Нет» — начать заново с выбранными настройками.",
                     "Продолжить прерванный прогон?",
                     MessageBoxButton.YesNo, MessageBoxImage.Question);
 
@@ -792,6 +802,7 @@ public partial class MainViewModel : ViewModelBase
                     "active" => "→ активен",
                     "dup"    => "⏭ дубль",
                     "skip"   => "⏭ пропущен",
+                    "unknown" => "⏳ требуется сверка",
                     _ => "",
                 };
                 if (status == "active") ActiveRecord = rec;

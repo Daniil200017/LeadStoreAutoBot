@@ -251,13 +251,13 @@ public class GoogleSheetsService
             }
 
             if (!found)
-                Log($"⚠ лист gid={requestedSheetId.Value} не найден — читаю первый лист");
+                throw new InvalidOperationException($"Лист gid={requestedSheetId.Value} не найден. Проверьте ссылку на нужную вкладку.");
         }
 
         var firstTitle = selectedProps.TryGetProperty("title", out var t) ? t.GetString() ?? "Лист1" : "Лист1";
         var firstSheetId = selectedProps.TryGetProperty("sheetId", out var sid) ? sid.GetInt32() : 0;
 
-        var range = $"{firstTitle}!A:C";
+        var range = $"'{firstTitle.Replace("'", "''")}'!A:C";
         Log($"шаг 4: чтение значений {range}");
         var valuesUrl = $"https://sheets.googleapis.com/v4/spreadsheets/{Uri.EscapeDataString(id)}/values/{Uri.EscapeDataString(range)}";
         var valuesJson = await ApiGetAsync(valuesUrl, token, ct);
@@ -353,7 +353,9 @@ public class GoogleSheetsService
                                            Action<string>? log = null,
                                            CancellationToken ct = default)
     {
-        if (string.IsNullOrEmpty(_spreadsheetId) || _firstSheetId == null) return 0;
+        var spreadsheetId = _spreadsheetId;
+        var sheetId = _firstSheetId;
+        if (string.IsNullOrEmpty(spreadsheetId) || sheetId == null) return 0;
 
         var valid = cells.Where(c => c.Row >= 1 && c.Column >= 1 && !string.IsNullOrEmpty(c.ColorKind)).ToList();
         if (valid.Count == 0) return 0;
@@ -373,7 +375,7 @@ public class GoogleSheetsService
                     {
                         range = new
                         {
-                            sheetId          = _firstSheetId,
+                            sheetId          = sheetId,
                             startRowIndex    = c.Row - 1,
                             endRowIndex      = c.Row,
                             startColumnIndex = c.Column - 1,
@@ -391,7 +393,7 @@ public class GoogleSheetsService
                 };
             }).ToArray();
 
-            if (await SendBatchUpdateAsync(new { requests }, log, ct))
+            if (await SendBatchUpdateAsync(spreadsheetId, new { requests }, log, ct))
                 painted += chunk.Count;
         }
 
@@ -399,7 +401,7 @@ public class GoogleSheetsService
     }
 
     /// <summary>Отправка одного batchUpdate с повторами. true — прошло.</summary>
-    private async Task<bool> SendBatchUpdateAsync(object payload, Action<string>? log, CancellationToken ct)
+    private async Task<bool> SendBatchUpdateAsync(string spreadsheetId, object payload, Action<string>? log, CancellationToken ct)
     {
         const int Attempts = 4;
         for (int attempt = 1; attempt <= Attempts; attempt++)
@@ -407,7 +409,7 @@ public class GoogleSheetsService
             try
             {
                 var token = await GetAccessTokenAsync(null, ct);
-                var url = $"https://sheets.googleapis.com/v4/spreadsheets/{Uri.EscapeDataString(_spreadsheetId!)}:batchUpdate";
+                var url = $"https://sheets.googleapis.com/v4/spreadsheets/{Uri.EscapeDataString(spreadsheetId)}:batchUpdate";
 
                 using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 attemptCts.CancelAfter(TimeSpan.FromSeconds(30));

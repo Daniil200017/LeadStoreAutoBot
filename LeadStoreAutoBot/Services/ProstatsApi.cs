@@ -36,22 +36,20 @@ public class ProstatsApi : IProjectApi
         "токен", "доступ запрещ", "не авторизов",
     };
 
-    public ProstatsApi()
+    public ProstatsApi() : this(new HttpClientHandler { AllowAutoRedirect = false }) { }
+
+    internal ProstatsApi(HttpMessageHandler handler)
     {
-        var handler = new HttpClientHandler
-        {
-            // Python отключал SSL верификацию (verify=False) — повторяем.
-            // TODO(безопасность): токен уходит в теле POST, MITM его снимет. См. разбор в CLAUDE.md.
-            ServerCertificateCustomValidationCallback = (_, _, _, _) => true,
-        };
-        // Таймаут задаём на каждый запрос через CancellationToken, а не глобально —
-        // иначе зависший вызов держит слот параллельности все 40 секунд.
         _http = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
     }
 
     /// <summary>Базовый вызов API с классификацией результата и таймаутом на попытку.</summary>
     private async Task<ApiCallResult> CallAsync(string token, object payload, int timeoutSec, CancellationToken ct)
     {
+        // После отправки POST даже шлюз с 502 не знает, успела ли CRM сохранить проект.
+        ApiCallResult Uncertain(string reason) => payload is ProjectCreateRequest
+            ? ApiCallResult.Timeout(reason) : ApiCallResult.Retry(reason);
+
         using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         attemptCts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
 
@@ -65,10 +63,14 @@ public class ProstatsApi : IProjectApi
             using var resp = await _http.PostAsJsonAsync(Constants.ApiEndpoint, dict, attemptCts.Token);
             var body = await resp.Content.ReadAsStringAsync(attemptCts.Token);
 
-            // Транспортный уровень: 5xx / 429 / 408 — это «сервису плохо», а не отказ по сути.
             int code = (int)resp.StatusCode;
-            if (code is 429 or 408 || code >= 500)
-                return ApiCallResult.Retry($"HTTP {code}");
+            if (code == 429)
+            {
+                var header = resp.Headers.RetryAfter;
+                var wait = header?.Delta ?? (header?.Date - DateTimeOffset.UtcNow);
+                return ApiCallResult.Retry("HTTP 429") with { RetryAfter = wait };
+            }
+            if (code == 408 || code >= 500) return Uncertain($"HTTP {code}");
             if (code == 401)
                 return ApiCallResult.Fatal("HTTP 401 — API не подтвердил авторизацию");
             if (code == 403)
@@ -79,23 +81,28 @@ public class ProstatsApi : IProjectApi
                 using var doc = JsonDocument.Parse(body);
                 var root = doc.RootElement.Clone();
                 var status = root.TryGetProperty("status", out var st) ? ElementText(st) : null;
-                if (status == "success")
+                if (status == "success" && resp.IsSuccessStatusCode)
                 {
                     var hasResult = root.TryGetProperty("result", out var res);
                     return ApiCallResult.Ok(hasResult ? res : null);
                 }
 
                 var msg = root.TryGetProperty("message", out var m) ? ElementText(m) : null;
+                if (status == "success" || (string.IsNullOrEmpty(status) && string.IsNullOrWhiteSpace(msg)))
+                    return Uncertain($"Некорректный ответ API (HTTP {code})");
                 var text = msg ?? $"API вернул status='{status}'";
                 var low = text.ToLowerInvariant();
 
                 if (FatalMarkers.Any(low.Contains))     return ApiCallResult.Fatal(text);
+                if (low.Contains("timeout") || low.Contains("timed out") || IsPhpCrash(text))
+                    return Uncertain(text);
                 if (TransientMarkers.Any(low.Contains)) return ApiCallResult.Retry(text);
                 return ApiCallResult.Reject(text);
             }
             catch (JsonException)
             {
                 // Не JSON — почти всегда HTML-заглушка nginx/cloudflare при падении бэкенда.
+                if (payload is ProjectCreateRequest) return Uncertain($"Ответ не в формате JSON (HTTP {code})");
                 var head = body.Length > 160 ? body[..160] : body;
                 return ApiCallResult.Retry($"не-JSON ответ (HTTP {code}): {head}");
             }
@@ -111,11 +118,11 @@ public class ProstatsApi : IProjectApi
         }
         catch (HttpRequestException ex)
         {
-            return ApiCallResult.Retry($"сеть: {ex.Message}");
+            return Uncertain($"сеть: {ex.Message}");
         }
         catch (Exception ex)
         {
-            return ApiCallResult.Retry($"{ex.GetType().Name}: {ex.Message}");
+            return Uncertain($"{ex.GetType().Name}: {ex.Message}");
         }
     }
 

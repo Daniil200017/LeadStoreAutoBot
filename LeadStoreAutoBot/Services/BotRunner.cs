@@ -68,8 +68,8 @@ public class BotRunCallbacks
 /// <summary>
 /// Полная оркестрация API-режима — 4 фазы как в Python:
 /// 1. Создание + skip_dup
-/// 2. Retry упавших
-/// 3. Final verify по полному списку
+/// 2. Точечная сверка неизвестных
+/// 3. Повтор только после двух проверок отсутствия
 /// 4. Подсчёт статистики, окраска строк
 /// </summary>
 public class BotRunner
@@ -332,7 +332,7 @@ public class BotRunner
                 log("🔍 Загружаю список существующих проектов...", LogLevel.Info);
                 try
                 {
-                    existing = await Task.Run(() => selenium.FindExistingProjectNames(siteUrl, exactLookupNames), ct);
+                    existing = await Task.Run(() => selenium.FindExistingProjectNames(siteUrl, exactLookupNames, ct), ct);
                     log($"  Найдено существующих: {existing.Count}", LogLevel.Dim);
                 }
                 catch (Exception ex)
@@ -360,6 +360,8 @@ public class BotRunner
                     $"⏳ Создаю... {doneCount}/{totalProjects}  ⏱ {es / 60:00}:{es % 60:00}");
             }
 
+            bool dispatchInterrupted = false;
+            var scheduled = new HashSet<string>(StringComparer.Ordinal);
             // ── Фаза 1 ───────────────────────────────────────────────────
             if (seleniumWorkers.Count > 1)
             {
@@ -385,7 +387,7 @@ public class BotRunner
 
                         lock (sync)
                         {
-                            if (opts.SkipDuplicates && SeleniumService.AnyProjectExists(existing, projName))
+                            if (!scheduled.Add(projName) || (opts.SkipDuplicates && SeleniumService.AnyProjectExists(existing, projName)))
                             {
                                 statsSkipped++; doneCount++;
                                 detailsSkipped.Add(projName + " (дубль)");
@@ -409,6 +411,16 @@ public class BotRunner
                                 cellStatus[(rec.RowNum, ptype)] = "ok";
                                 cb.RowStatusChanged?.Invoke(rec, "ok");
                                 log($"  ✅ [окно {workerIndex + 1}] {projName}", LogLevel.Ok);
+                                UpdateProgress();
+                            }
+                        }
+                        catch (InvalidOperationException ex) when (IsExistingPhoneRejected(ex.Message, phone))
+                        {
+                            lock (sync)
+                            {
+                                statsSkipped++; doneCount++;
+                                detailsSkipped.Add(projName + " (номер уже есть в CRM)");
+                                cellStatus[(rec.RowNum, ptype)] = "dup";
                                 UpdateProgress();
                             }
                         }
@@ -447,7 +459,7 @@ public class BotRunner
                                 statsErrors++; doneCount++;
                                 failedList.Add((phone, ptype, rec));
                                 cellStatus[(rec.RowNum, ptype)] = "err";
-                                log($"  ⚠ [окно {workerIndex + 1}] {projName}: {ex.Message} → в повтор", LogLevel.Err);
+                                log($"  ⚠ [окно {workerIndex + 1}] {projName}: {ex.Message} → в повтор", LogLevel.Warn);
                                 cb.RowStatusChanged?.Invoke(rec, "err");
                                 UpdateProgress();
                             }
@@ -458,9 +470,10 @@ public class BotRunner
 
                 if (stopDispatch)
                 {
+                    dispatchInterrupted = true;
                     while (queue.TryDequeue(out var left))
                     {
-                        cellStatus[(left.Rec.RowNum, left.Type)] = "unknown";
+                        cellStatus[(left.Rec.RowNum, left.Type)] = "skipped";
                         detailsFailed.Add($"{left.Phone}_{left.Rec.Site}_{left.Type} (не запускался после аварийной остановки)");
                         statsErrors++;
                     }
@@ -510,10 +523,10 @@ public class BotRunner
                     if (ct.IsCancellationRequested) break;
 
                     var projName = $"{phone}_{rec.Site}_{ptype}";
-                    if (opts.SkipDuplicates && SeleniumService.AnyProjectExists(existing, projName))
+                    if (!scheduled.Add(projName) || (opts.SkipDuplicates && SeleniumService.AnyProjectExists(existing, projName)))
                     {
                         log($"  ⏭ Дубль: {phone} | {rec.Site}", LogLevel.Dim);
-                        statsSkipped++;
+                        statsSkipped++; doneCount++;
                         detailsSkipped.Add($"{projName} (дубль)");
                         cellStatus[(rec.RowNum, ptype)] = "dup";
                         UpdateProgress();
@@ -534,10 +547,17 @@ public class BotRunner
                         existing.Add(projName);
                         cellStatus[(rec.RowNum, ptype)] = "ok";
                     }
+                    catch (InvalidOperationException ex) when (IsExistingPhoneRejected(ex.Message, phone))
+                    {
+                        statsSkipped++; doneCount++;
+                        detailsSkipped.Add(projName + " (номер уже есть в CRM)");
+                        cellStatus[(rec.RowNum, ptype)] = "dup";
+                        UpdateProgress();
+                    }
                     catch (UnconfirmedSaveException ex)
                     {
                         log($"  ⚠ {projName}: {ex.Message}", LogLevel.Warn);
-                        statsErrors++; anyErr = true;
+                        statsErrors++; doneCount++; anyErr = true;
                         cellStatus[(rec.RowNum, ptype)] = "unknown";
                         detailsFailed.Add($"{projName} (результат неизвестен, повтор отключён)");
                         existing.Add(projName);
@@ -545,7 +565,7 @@ public class BotRunner
                     catch (Exception ex) when (IsBrowserDead(ex))
                     {
                         log($"  🛑 {projName}: браузер закрыт пользователем — прерываю", LogLevel.Err);
-                        statsErrors++; anyErr = true;
+                        statsErrors++; doneCount++; anyErr = true;
                         cellStatus[(rec.RowNum, ptype)] = "err";
                         detailsFailed.Add($"{projName} (браузер закрыт)");
                         browserClosed = true;
@@ -554,8 +574,8 @@ public class BotRunner
                     catch (Exception ex)
                     {
                         var msg = ex.Message.Length > 200 ? ex.Message[..200] : ex.Message;
-                        log($"  ⚠ {projName}: {msg} → в повтор", LogLevel.Err);
-                        statsErrors++; anyErr = true;
+                        log($"  ⚠ {projName}: {msg} → в повтор", LogLevel.Warn);
+                        statsErrors++; doneCount++; anyErr = true;
                         failedList.Add((phone, ptype, rec));
                         cellStatus[(rec.RowNum, ptype)] = "err";
                         try
@@ -590,6 +610,10 @@ public class BotRunner
                 cb.StatusTextChanged?.Invoke($"🔄 Повтор {failedList.Count}...");
                 await Task.Delay(3000, ct);
 
+                // Перед повтором проверяем только спорные строки, включая каждого оператора.
+                var retryNames = failedList.Select(j => $"{j.Phone}_{j.Rec.Site}_{j.Type}")
+                    .SelectMany(name => new[] { name }.Concat(operatorPrefixes.Select(op => op + "_" + name))).ToArray();
+                var retryExisting = await Task.Run(() => selenium.FindExistingProjectNames(siteUrl, retryNames, ct), ct);
                 var stillFailed = new List<(string Phone, string Type, PhoneRecord Rec)>();
                 for (int idx = 0; idx < failedList.Count; idx++)
                 {
@@ -597,18 +621,35 @@ public class BotRunner
                     if (browserClosed) break;
                     _pauseGate.Wait(ct);
                     var (phone, ptype, rec) = failedList[idx];
-                    log($"  🔄 [{idx + 1}/{failedList.Count}] Повтор: {phone}_{rec.Site}_{ptype}", LogLevel.Info);
+                    string retryName = $"{phone}_{rec.Site}_{ptype}";
+                    if (SeleniumService.ProjectExists(retryExisting, retryName, operatorPrefixes))
+                    {
+                        statsSkipped++;
+                        statsErrors = Math.Max(0, statsErrors - 1);
+                        cellStatus[(rec.RowNum, ptype)] = "dup";
+                        detailsSkipped.Add(retryName + " (уже есть в CRM)");
+                        continue;
+                    }
+                    var retryOps = operatorPrefixes.Where(op => !retryExisting.Contains(op + "_" + retryName)).ToArray();
+                    log($"  🔄 [{idx + 1}/{failedList.Count}] Повтор: {retryName}", LogLevel.Info);
                     try
                     {
                         await Task.Run(() => selenium.CreateProject(
                             phone, ptype, opts.SourceType, opts.Tag, opts.RegionNames,
                             opts.Limit, opts.Days, rec.Site, siteUrl,
-                            System.Array.ConvertAll(opts.Operators, o => o.Prefix)), ct);
+                            retryOps), ct);
                         log($"  ✅ Повтор успешен", LogLevel.Ok);
                         statsCreated++;
                         statsErrors = Math.Max(0, statsErrors - 1);
                         detailsCreated.Add($"{phone}_{rec.Site}_{ptype} (повтор)");
                         cellStatus[(rec.RowNum, ptype)] = "ok";
+                    }
+                    catch (InvalidOperationException ex) when (IsExistingPhoneRejected(ex.Message, phone))
+                    {
+                        statsSkipped++;
+                        statsErrors = Math.Max(0, statsErrors - 1);
+                        cellStatus[(rec.RowNum, ptype)] = "dup";
+                        detailsSkipped.Add($"{phone}_{rec.Site}_{ptype} (номер уже есть в CRM)");
                     }
                     catch (UnconfirmedSaveException ex2)
                     {
@@ -661,13 +702,15 @@ public class BotRunner
             {
                 log(SEP, LogLevel.Dim);
                 log($"🔎 Проверяю {uncertainJobs.Count} неопределённых перед безопасной добивкой...", LogLevel.Bold);
-                var confirmed = await Task.Run(() => selenium.FindExistingProjectNames(siteUrl, exactLookupNames), ct);
+                var uncertainNames = uncertainJobs.Select(j => $"{j.Phone}_{j.Rec.Site}_{j.Type}")
+                    .SelectMany(name => new[] { name }.Concat(operatorPrefixes.Select(op => op + "_" + name))).ToArray();
+                var confirmed = await Task.Run(() => selenium.FindExistingProjectNames(siteUrl, uncertainNames, ct), ct);
                 var absent = uncertainJobs.Where(j => !SeleniumService.ProjectExists(confirmed,
                     $"{j.Phone}_{j.Rec.Site}_{j.Type}", operatorPrefixes)).ToList();
                 if (absent.Count > 0)
                 {
                     await Task.Delay(3000, ct);
-                    confirmed.UnionWith(await Task.Run(() => selenium.FindExistingProjectNames(siteUrl, exactLookupNames), ct));
+                    confirmed.UnionWith(await Task.Run(() => selenium.FindExistingProjectNames(siteUrl, uncertainNames, ct), ct));
                     absent = absent.Where(j => !SeleniumService.ProjectExists(confirmed,
                         $"{j.Phone}_{j.Rec.Site}_{j.Type}", operatorPrefixes)).ToList();
                 }
@@ -686,16 +729,23 @@ public class BotRunner
                 foreach (var j in absent)
                 {
                     ct.ThrowIfCancellationRequested();
+                    _pauseGate.Wait(ct);
                     var name = $"{j.Phone}_{j.Rec.Site}_{j.Type}";
+                    var missingOperators = operatorPrefixes.Where(op => !confirmed.Contains(op + "_" + name)).ToArray();
+                    if (missingOperators.Length == 0) continue;
                     try
                     {
                         await Task.Run(() => selenium.CreateProject(j.Phone, j.Type, opts.SourceType, opts.Tag,
-                            opts.RegionNames, opts.Limit, opts.Days, j.Rec.Site, siteUrl, operatorPrefixes), ct);
+                            opts.RegionNames, opts.Limit, opts.Days, j.Rec.Site, siteUrl, missingOperators), ct);
                         cellStatus[(j.Rec.RowNum, j.Type)] = "ok";
                         statsCreated++; statsErrors = Math.Max(0, statsErrors - 1);
                         detailsFailed.RemoveAll(x => x.StartsWith(name, StringComparison.Ordinal));
                         detailsCreated.Add(name + " (безопасная добивка)");
                         log($"  ✅ {name}: доздан", LogLevel.Ok);
+                    }
+                    catch (UnconfirmedSaveException ex)
+                    {
+                        log($"  ⏳ {name}: {ex.Message}", LogLevel.Warn);
                     }
                     catch (Exception ex)
                     {
@@ -710,10 +760,12 @@ public class BotRunner
             // ── Итог + раскраска Google Таблицы ─────────────────────────
             sw.Stop();
             var elapsed = (int)sw.Elapsed.TotalSeconds;
-            await ColorSheetAndSaveHistoryAsync(elapsed, false);
+            bool interrupted = ct.IsCancellationRequested || dispatchInterrupted || browserClosed;
+            await ColorSheetAndSaveHistoryAsync(elapsed, interrupted);
+            string outcome = interrupted ? "⏸ Прогон прерван" : statsErrors > 0 ? "Завершено с замечаниями" : "✅ Готово";
             cb.StatsChanged?.Invoke(statsCreated, statsSkipped, statsErrors);
             log(SEP, LogLevel.Dim);
-            log($"🏁 ГОТОВО!  ✅ {statsCreated}   ⏭ {statsSkipped}   ❌ {statsErrors}   ⏱ {elapsed / 60:00}:{elapsed % 60:00}",
+            log($"{outcome}  ✅ {statsCreated}   ⏭ {statsSkipped}   ❌ {statsErrors}   ⏱ {elapsed / 60:00}:{elapsed % 60:00}",
                 LogLevel.Bold);
             if (failedList.Count > 0)
             {
@@ -728,9 +780,10 @@ public class BotRunner
             int uncertain = cellStatus.Values.Count(s => s == "unknown");
             if (uncertain > 0)
                 log($"⚠ Без подтверждения: {uncertain}. Автоповтор отключён, ячейки оставлены без изменения.", LogLevel.Warn);
-            cb.StatusTextChanged?.Invoke($"✅ Готово! Создано {statsCreated}  ⏱ {elapsed / 60:00}:{elapsed % 60:00}");
-            cb.ProgressChanged?.Invoke(totalProjects, totalProjects);
+            cb.StatusTextChanged?.Invoke($"{outcome}. Создано {statsCreated}  ⏱ {elapsed / 60:00}:{elapsed % 60:00}");
+            cb.ProgressChanged?.Invoke(Math.Max(0, doneCount - uncertain), totalProjects);
 
+            if (interrupted) return;
             if (statsErrors > 0) App.Sound.PlayError();
             else App.Sound.PlayDone();
         }
@@ -765,7 +818,8 @@ public class BotRunner
 
             // Раскраска нужна только если мы загружали из Google Таблицы
             // и было хоть что-то обработано
-            if (App.Sheets.CurrentSpreadsheetId != null && cellStatus.Count > 0 && workRecs.Count > 0)
+            if (cellStatus.Count > 0 && workRecs.Count > 0 &&
+                ((!opts.UseManualTable && App.Sheets.CurrentSpreadsheetId != null) || cellStatus.ContainsValue("unknown")))
             {
                 bool verified = false;
                 if (!browserClosed)
@@ -811,48 +865,51 @@ public class BotRunner
                     }
                 }
 
-                if (!verified)
-                    log("⚠ Раскрашиваю БЕЗ сверки с сервером — проверьте Google Таблицу вручную!", LogLevel.Warn);
-                else
-                    log("🎨 Раскрашиваю Google Таблицу...", LogLevel.Info);
-
-                // Собираем ВСЕ ячейки и красим одним batch-запросом с ожиданием.
-                // Раньше тут было `_ = ColorCellAsync(...)` на каждую ячейку — запросы
-                // улетали без await, и при закрытии приложения часть просто не долетала.
-                var paint = new List<GoogleSheetsService.CellPaint>();
-                foreach (var rec in workRecs)
+                if (!opts.UseManualTable && App.Sheets.CurrentSpreadsheetId != null)
                 {
-                    cellStatus.TryGetValue((rec.RowNum, "O"), out var opSt);
-                    cellStatus.TryGetValue((rec.RowNum, "M"), out var mgSt);
+                    if (!verified)
+                        log("⚠ Раскрашиваю БЕЗ сверки с сервером — проверьте Google Таблицу вручную!", LogLevel.Warn);
+                    else
+                        log("🎨 Раскрашиваю Google Таблицу...", LogLevel.Info);
 
-                    string OpColor(string? s) => s switch
+                    // Собираем ВСЕ ячейки и красим одним batch-запросом с ожиданием.
+                    // Раньше тут было `_ = ColorCellAsync(...)` на каждую ячейку — запросы
+                    // улетали без await, и при закрытии приложения часть просто не долетала.
+                    var paint = new List<GoogleSheetsService.CellPaint>();
+                    foreach (var rec in workRecs)
                     {
-                        "ok"  => "yellow",
-                        "err" => "red",
-                        "dup" => "red",
-                        _     => "",
-                    };
+                        cellStatus.TryGetValue((rec.RowNum, "O"), out var opSt);
+                        cellStatus.TryGetValue((rec.RowNum, "M"), out var mgSt);
 
-                    if (!string.IsNullOrEmpty(rec.Op) && !string.IsNullOrEmpty(opSt))
-                    {
-                        var c = OpColor(opSt);
-                        if (c != "") paint.Add(new GoogleSheetsService.CellPaint(rec.RowNum, 2, c));
+                        string OpColor(string? s) => s switch
+                        {
+                            "ok"  => "yellow",
+                            "err" => "red",
+                            "dup" => "",
+                            _     => "",
+                        };
+
+                        if (!string.IsNullOrEmpty(rec.Op) && !string.IsNullOrEmpty(opSt))
+                        {
+                            var c = OpColor(opSt);
+                            if (c != "") paint.Add(new GoogleSheetsService.CellPaint(rec.RowNum, 2, c));
+                        }
+
+                        if (!string.IsNullOrEmpty(rec.Mg) && !string.IsNullOrEmpty(mgSt))
+                        {
+                            var c = OpColor(mgSt);
+                            if (rec.Mg == rec.Op && !string.IsNullOrEmpty(rec.Op) && c != "") c = "pink";
+                            if (c != "") paint.Add(new GoogleSheetsService.CellPaint(rec.RowNum, 3, c));
+                        }
                     }
 
-                    if (!string.IsNullOrEmpty(rec.Mg) && !string.IsNullOrEmpty(mgSt))
-                    {
-                        var c = OpColor(mgSt);
-                        if (rec.Mg == rec.Op && !string.IsNullOrEmpty(rec.Op) && c != "") c = "pink";
-                        if (c != "") paint.Add(new GoogleSheetsService.CellPaint(rec.RowNum, 3, c));
-                    }
+                    int colored = await App.Sheets.ColorCellsAsync(paint, s => log("   ⚠ " + s, LogLevel.Warn));
+                    if (colored == paint.Count)
+                        log($"   Закрашено {colored} ячеек", LogLevel.Dim);
+                    else
+                        log($"   ⚠ Закрашено {colored} из {paint.Count} — остальное не прошло, проверь таблицу.",
+                            LogLevel.Warn);
                 }
-
-                int colored = await App.Sheets.ColorCellsAsync(paint, s => log("   ⚠ " + s, LogLevel.Warn));
-                if (colored == paint.Count)
-                    log($"   Закрашено {colored} ячеек", LogLevel.Dim);
-                else
-                    log($"   ⚠ Закрашено {colored} из {paint.Count} — остальное не прошло, проверь таблицу.",
-                        LogLevel.Warn);
             }
 
             // Сохраняем историю один раз
@@ -942,11 +999,25 @@ public class BotRunner
             if (!opts.UseQuickUrl && (string.IsNullOrWhiteSpace(opts.Login) || string.IsNullOrWhiteSpace(opts.Password)))
                 throw new InvalidOperationException("для резервной сверки нужны логин и пароль CRM");
 
-            await EnsureVerifyBrowserAsync(token);
-
             var requested = names.Where(n => !string.IsNullOrWhiteSpace(n))
                                  .Distinct(StringComparer.Ordinal).ToArray();
-            var found = await Task.Run(() => verifyBrowser!.FindExistingProjectNames(opts.SiteUrl, requested), token);
+            var found = await ApiRecovery.ReadAsync(async () =>
+            {
+                await EnsureVerifyBrowserAsync(token);
+                return await Task.Run(() => verifyBrowser!.FindExistingProjectNames(opts.SiteUrl, requested, token), token);
+            }, ex => ex is OpenQA.Selenium.WebDriverException or System.Text.Json.JsonException ||
+                     ex.Message.Contains("HTTP 5") || ex.Message.Contains("HTTP 0") ||
+                     ex.Message.Contains("HTTP 429") || ex.Message.Contains("Пустой ответ"),
+            (delay, ex) =>
+            {
+                log($"⏳ CRM не ответила на сверку. Повторю проверку через {delay} с.", LogLevel.Warn);
+                // Обычные HTTP-сбои не требуют нового входа и запуска Chrome.
+                if (verifyBrowser != null && ex is OpenQA.Selenium.WebDriverException)
+                {
+                    verifyBrowser.Quit();
+                    verifyBrowser = null;
+                }
+            }, token);
             var result = new ExistingProjectsSnapshot();
             foreach (var name in found)
             {
@@ -971,11 +1042,20 @@ public class BotRunner
                 Headless = true,
                 Log = (m, l) => log("   [CRM] " + m, l)
             };
-            await Task.Run(verifyBrowser.Start, token);
-            if (opts.UseQuickUrl)
-                await Task.Run(() => verifyBrowser.QuickLogin(opts.QuickUrl), token);
-            else
-                await Task.Run(() => verifyBrowser.Login(opts.Login, opts.Password, opts.SiteUrl), token);
+            try
+            {
+                await Task.Run(verifyBrowser.Start, token);
+                if (opts.UseQuickUrl)
+                    await Task.Run(() => verifyBrowser.QuickLogin(opts.QuickUrl), token);
+                else
+                    await Task.Run(() => verifyBrowser.Login(opts.Login, opts.Password, opts.SiteUrl), token);
+            }
+            catch
+            {
+                verifyBrowser.Quit();
+                verifyBrowser = null;
+                throw;
+            }
         }
 
         try
@@ -990,7 +1070,7 @@ public class BotRunner
             // ── Загрузка таблицы (если не ручной режим) ──────────────────
             if (opts.UseManualTable)
             {
-                workRecs = opts.Records.Where(r => r.HasData).ToList();
+                workRecs = ApplyRange(opts.Records.Where(r => r.HasData), opts).ToList();
                 if (workRecs.Count == 0)
                 {
                     log("❌ Таблица пуста. В ручном режиме нужно заполнить данные на вкладке ТАБЛИЦА.", LogLevel.Err);
@@ -1065,12 +1145,8 @@ public class BotRunner
                 var selectedAvailable = opts.Operators.Where(o => available.Contains(o.Prefix)).ToArray();
                 if (selectedAvailable.Length == 0)
                 {
-                    // Кабинеты нового типа обычно работают через B4. Если его
-                    // нет — берём первый реально доступный пункт формы.
-                    var preferred = available.Contains("B4") ? "B4" : availablePrefixes[0];
-                    selectedAvailable = Constants.AllOperators
-                        .Where(o => o.Prefix == preferred)
-                        .Select(o => (o.Prefix, o.Code)).ToArray();
+                    throw new InvalidOperationException("Выбранные операторы недоступны. В этом кабинете есть " +
+                        string.Join(", ", availablePrefixes) + ". Проверьте выбор операторов.");
                 }
                 effectiveOperators = selectedAvailable;
 
@@ -1087,7 +1163,9 @@ public class BotRunner
             }
 
             ExistingProjectsSnapshot snapshot;
-            if (opts.SkipDuplicates)
+            // После обрыва часть запросов могла дойти до CRM, но не попасть в журнал.
+            bool checkDuplicates = opts.SkipDuplicates || opts.ResumeFrom != null;
+            if (checkDuplicates)
             {
                 try
                 {
@@ -1124,7 +1202,7 @@ public class BotRunner
                     var baseName = $"{phone}_{rec.Site}_{ptype}";
 
                     // Дубль по телефону целиком — пропускаем все операторы разом
-                    if (opts.SkipDuplicates && snapshot.BaseNames.Contains(baseName))
+                    if (checkDuplicates && snapshot.BaseNames.Contains(baseName))
                     {
                         dupPhones.Add((phone, ptype, rec.RowNum));
                         statsSkipped += effectiveOperators.Length;
@@ -1137,10 +1215,11 @@ public class BotRunner
                     {
                         var fullName = $"{opPrefix}_{baseName}";
 
-                        if (opts.SkipDuplicates &&
+                        if (checkDuplicates &&
                             (snapshot.FullNames.Contains(fullName) || snapshot.NameSrc.Contains((baseName, opSrc))))
                         {
                             statsSkipped++;
+                            dupPhones.Add((phone, ptype, rec.RowNum));
                             detailsSkipped.Add($"{fullName} (уже существует)");
                             continue;
                         }
@@ -1162,27 +1241,16 @@ public class BotRunner
                 }
             }
 
-            // ── Продолжение прерванного прогона ──────────────────────────
-            int resumedCount = 0;
-            if (res.ResumeEnabled && opts.ResumeFrom is { } prev && prev.Done.Count > 0)
-            {
-                foreach (var j in jobs)
-                {
-                    if (prev.Done.TryGetValue(j.FullName, out var st) && (st == "ok" || st == "dup"))
-                    {
-                        j.State = st;
-                        resumedCount++;
-                    }
-                }
-                if (resumedCount > 0)
-                    log($"↩ Продолжаю прерванный прогон от {prev.Started:dd.MM HH:mm}: " +
-                        $"{resumedCount} проектов уже созданы, их пропускаю.", LogLevel.Ok);
-            }
+            // Журнал может относиться к другому кабинету или устареть после удаления.
+            // Продолжаем по фактическому состоянию CRM, а не только по строкам "ok" на диске.
+            if (opts.ResumeFrom != null)
+                log($"↩ Продолжаю по данным CRM. Уже существует проектов: {statsSkipped}.", LogLevel.Info);
 
             var pending = jobs.Where(j => j.State == "").ToList();
 
             if (pending.Count == 0)
             {
+                if (opts.ResumeFrom != null) RunJournal.Discard();
                 log("✅ Создавать нечего — всё уже существует или сделано в прошлом прогоне.", LogLevel.Ok);
                 completed = true;
                 return;
@@ -1203,6 +1271,8 @@ public class BotRunner
             log(SEP, LogLevel.Dim);
 
             journal = RunJournal.Start(opts.SheetUrl ?? "", opts.Tag ?? "", pending.Count);
+
+            if (!journal.CanResume) log("Журнал недоступен. При закрытии программы продолжение может быть недоступно.", LogLevel.Warn);
 
             ProjectCreateRequest Build(ApiJob j) => new()
             {
@@ -1227,34 +1297,24 @@ public class BotRunner
             // ── Счётчики (несколько потоков → только Interlocked) ────────
             int doneCount = 0, cntOk = 0, cntErr = 0;
             int total = pending.Count;
-            var detailsLock = new object();
-
             void OnJobDone(ApiJob j)
             {
                 journal?.Record(j.FullName, j.RowNum, j.State, j.Error);
 
                 if (j.State == "ok")            Interlocked.Increment(ref cntOk);
-                else if (j.State == "err")      Interlocked.Increment(ref cntErr);
+                else if (j.State is "err" or "unknown" or "skipped") Interlocked.Increment(ref cntErr);
 
                 int done = Interlocked.Increment(ref doneCount);
                 int ok = Volatile.Read(ref cntOk), err = Volatile.Read(ref cntErr);
 
-                cb.StatsChanged?.Invoke(ok, statsSkipped, err);
+                cb.StatsChanged?.Invoke(ok, statsSkipped, 0);
                 cb.ProgressChanged?.Invoke(done, total);
                 cb.RowStatusChanged?.Invoke(j.Rec, "active");
-
-                if (j.State == "err" || j.State == "unknown")
-                {
-                    var msg = j.Error ?? "";
-                    if (msg.Length > 90) msg = msg[..90];
-                    log($"  {(j.State == "err" ? "❌" : "⁇")} {j.FullName}: {msg}",
-                        j.State == "err" ? LogLevel.Err : LogLevel.Warn);
-                }
 
                 if (done % 25 == 0 || done == total)
                 {
                     int es = (int)sw.Elapsed.TotalSeconds;
-                    log($"   … {done}/{total} · ✅ {ok} · ❌ {err} · ⏱ {es / 60:00}:{es % 60:00}", LogLevel.Dim);
+                    log($"   … {done}/{total} · ✅ {ok} · к проверке {err} · ⏱ {es / 60:00}:{es % 60:00}", LogLevel.Dim);
                 }
 
                 int e2 = (int)sw.Elapsed.TotalSeconds;
@@ -1263,46 +1323,45 @@ public class BotRunner
 
             // ── Фаза 1: параллельное создание ────────────────────────────
             var batch = new ApiBatchRunner(_api, res, log);
-            await batch.RunAsync(opts.ApiToken, pending, Build, throttle, _pauseGate, OnJobDone, ct);
+            try
+            {
+                await batch.RunAsync(opts.ApiToken, pending, Build, throttle, _pauseGate, OnJobDone, ct);
+            }
+            catch (FatalApiException)
+            {
+                await ReconcileAsync("🔍 Проверяю отправленные до отказа карточки...", unknownOnly: true);
+                throw;
+            }
 
             if (throttle.GaveUp)
                 endNote = "сервис не восстановился";
 
-            // ── Фаза 2: сверка «непонятных» и упавших ────────────────────
-            await ReconcileAsync("🔍 Сверяю результат с сервером...", ct);
-
-            // ── Фаза 3: добивка того, что реально не создалось ───────────
-            foreach (var duplicate in jobs.Where(j => j.State == "err" && IsExistingPhoneRejected(j.Error, j.Phone)))
-                MarkExistingPhone(duplicate, duplicate.Error);
-
-            var retry = jobs.Where(j => j.State is "err" or "unknown")
-                            .Where(j => !IsPhoneContentRejected(j.Error)).ToList();
-            if (retry.Count > 0 && !ct.IsCancellationRequested && !throttle.GaveUp)
-            {
-                log(SEP, LogLevel.Dim);
-                log($"🔄 Добиваю {retry.Count} несозданных...", LogLevel.Bold);
-                cb.StatusTextChanged?.Invoke($"🔄 Повтор {retry.Count}...");
-                foreach (var j in retry) { j.State = ""; j.Error = null; }
-
-                try { await Task.Delay(2000, ct); } catch (OperationCanceledException) { }
-                await batch.RunAsync(opts.ApiToken, retry, Build, throttle, _pauseGate,
-                                     j => journal?.Record(j.FullName, j.RowNum, j.State, j.Error), ct);
-
-                await ReconcileAsync("🔍 Повторная сверка...", ct);
-            }
+            bool verified = await ApiRecovery.RunAsync(jobs, res.MaxAttempts, throttle, ReconcileAsync,
+                async retry =>
+                {
+                    log($"🔄 Повторяю отправку отсутствующих в CRM проектов: {retry.Count}.", LogLevel.Info);
+                    cb.StatusTextChanged?.Invoke($"🔄 Повтор {retry.Count}...");
+                    try
+                    {
+                        await batch.RunAsync(opts.ApiToken, retry, Build, throttle, _pauseGate,
+                            j => journal?.Record(j.FullName, j.RowNum, j.State, j.Error), ct);
+                    }
+                    catch (FatalApiException)
+                    {
+                        await ReconcileAsync("🔍 Проверяю отправленные до отказа карточки...", unknownOnly: true);
+                        throw;
+                    }
+                }, ct);
 
             // prostats.info отбрасывает часть корректно выглядящих городских и
             // мобильных номеров («Нет корректных номеров» / «Введите номера»),
             // хотя форма CRM принимает их. Не роняем весь большой прогон:
             // только такие окончательно отклонённые задания безопасно доздаём
             // через CRM, предварительно проверив точные имена на дубли.
-            foreach (var duplicate in jobs.Where(j => j.State == "err" && IsExistingPhoneRejected(j.Error, j.Phone)))
-                MarkExistingPhone(duplicate, duplicate.Error);
-
             var visualFallback = jobs.Where(j => j.State == "err" && IsPhoneContentRejected(j.Error))
                                      .GroupBy(j => (j.RowNum, j.Phone, j.Ptype, j.BaseName))
                                      .ToList();
-            if (visualFallback.Count > 0 && !ct.IsCancellationRequested)
+            if (verified && visualFallback.Count > 0 && !ct.IsCancellationRequested && !throttle.GaveUp)
             {
                 log(SEP, LogLevel.Dim);
                 log($"🌐 API отклонил {visualFallback.Sum(g => g.Count())} проектов по содержимому — " +
@@ -1314,23 +1373,9 @@ public class BotRunner
                     foreach (var group in visualFallback)
                     {
                         ct.ThrowIfCancellationRequested();
-                        var groupJobs = group.ToList();
-                        var lookup = groupJobs.SelectMany(j => new[] { j.FullName, j.BaseName });
-                        var existing = await Task.Run(
-                            () => verifyBrowser!.FindExistingProjectNames(opts.SiteUrl, lookup), ct);
-
-                        var missing = groupJobs.Where(j =>
-                            !existing.Contains(j.FullName) &&
-                            !existing.Contains(j.BaseName)).ToList();
-
-                        foreach (var found in groupJobs.Except(missing))
-                        {
-                            found.State = "ok";
-                            found.Error = null;
-                            journal?.Record(found.FullName, found.RowNum, "ok", "подтверждён перед визуальной добивкой");
-                        }
-                        if (missing.Count == 0) continue;
-
+                        _pauseGate.Wait(ct);
+                        // Групповая сверка выше уже исключила существующие проекты.
+                        var missing = group.ToList();
                         var opPrefixes = missing.Select(j => j.OpPrefix).Distinct().ToArray();
                         var sample = missing[0];
                         try
@@ -1348,6 +1393,16 @@ public class BotRunner
                             }
                             log($"   ✅ {sample.BaseName}: создан через CRM ({string.Join(", ", opPrefixes)})", LogLevel.Ok);
                         }
+                        catch (UnconfirmedSaveException ex)
+                        {
+                            foreach (var job in missing)
+                            {
+                                job.State = "unknown";
+                                job.Error = ex.Message;
+                                journal?.Record(job.FullName, job.RowNum, job.State, job.Error);
+                            }
+                        }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                         catch (InvalidOperationException ex) when (IsExistingPhoneRejected(ex.Message, sample.Phone))
                         {
                             foreach (var job in missing)
@@ -1362,13 +1417,21 @@ public class BotRunner
                         }
                     }
                 }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch (Exception ex)
                 {
                     log($"⚠ Резервный визуальный режим не запустился: {ex.Message}", LogLevel.Err);
                 }
             }
 
-            completed = !ct.IsCancellationRequested && !throttle.GaveUp;
+            if (visualFallback.Count > 0 && verified && jobs.Any(j => j.State == "unknown"))
+                await ReconcileAsync("🔍 Проверяю резервное сохранение...", unknownOnly: true);
+
+            if (ct.IsCancellationRequested) endNote = "остановлено пользователем";
+            else if (throttle.GaveUp) endNote = "сервис не восстановился";
+            else if (jobs.Any(j => j.State == "skipped")) endNote = "исчерпаны попытки";
+            else if (!verified || jobs.Any(j => j.State == "unknown")) endNote = "требуется сверка";
+            completed = endNote == "" && jobs.All(j => j.State is "ok" or "dup" or "err");
 
             void MarkExistingPhone(ApiJob job, string? reason)
             {
@@ -1380,10 +1443,14 @@ public class BotRunner
             }
 
             // Локальная функция: подтягивает состояние с сервера и чинит статусы
-            async Task ReconcileAsync(string title, CancellationToken token)
+            async Task<bool> ReconcileAsync(string title, bool unknownOnly = false)
             {
-                var needCheck = jobs.Where(j => j.State is "err" or "unknown" or "skipped").ToList();
-                if (needCheck.Count == 0) return;
+                foreach (var duplicate in jobs.Where(j => j.State == "err" && IsExistingPhoneRejected(j.Error, j.Phone)))
+                    MarkExistingPhone(duplicate, duplicate.Error);
+                var needCheck = jobs.Where(j => j.State == "unknown" ||
+                    (!unknownOnly && !ct.IsCancellationRequested && !throttle.GaveUp &&
+                     j.State == "err" && IsPhoneContentRejected(j.Error))).ToList();
+                if (needCheck.Count == 0) return true;
 
                 log(title, LogLevel.Info);
                 cb.StatusTextChanged?.Invoke("🔍 Проверка результатов...");
@@ -1410,18 +1477,18 @@ public class BotRunner
                 {
                     log($"⚠ Точечная сверка не удалась: {ex.Message}. " +
                         "Неподтверждённые проекты не повторяю вслепую.", LogLevel.Warn);
-                    return;
+                    return false;
                 }
 
                 int rescued = 0;
                 foreach (var j in needCheck)
                 {
-                    bool onServer =
-                        verify.FullNames.Contains(j.FullName)
-                        || verify.NameSrc.Contains((j.BaseName, j.OpSrc))
-                        || verify.ContentSrc.Contains((j.Phone, j.OpSrc));
-
-                    if (onServer && j.State != "ok")
+                    if (!verify.FullNames.Contains(j.FullName) && verify.BaseNames.Contains(j.BaseName))
+                    {
+                        MarkExistingPhone(j, "проект без префикса уже существует");
+                        continue;
+                    }
+                    if (verify.FullNames.Contains(j.FullName))
                     {
                         j.State = "ok";
                         j.Error = null;
@@ -1431,6 +1498,7 @@ public class BotRunner
                 }
                 if (rescued > 0)
                     log($"   ✅ Сверка нашла на сервере ещё {rescued} проектов — засчитал как созданные.", LogLevel.Ok);
+                return true;
             }
         }
         catch (OperationCanceledException)
@@ -1476,17 +1544,20 @@ public class BotRunner
         {
             if (finalizeRan) return;
             finalizeRan = true;
-            if (workRecs.Count == 0) return;
+            if (workRecs.Count == 0 || (jobs.Count == 0 && !completed)) return;
 
             int elapsed = (int)sw.Elapsed.TotalSeconds;
 
             int created  = jobs.Count(j => j.State == "ok");
-            int failed   = jobs.Count(j => j.State is "err" or "unknown");
+            int failed   = jobs.Count(j => j.State == "err");
+            int uncertain = jobs.Count(j => j.State == "unknown");
             int untouched = jobs.Count(j => j.State is "" or "skipped");
 
             var detailsCreated = jobs.Where(j => j.State == "ok").Select(j => j.FullName).ToList();
-            var detailsFailed  = jobs.Where(j => j.State is "err" or "unknown")
+            var detailsFailed  = jobs.Where(j => j.State == "err")
                                      .Select(j => $"{j.FullName} — {j.Error ?? "не создан"}").ToList();
+            detailsFailed.AddRange(jobs.Where(j => j.State == "unknown")
+                .Select(j => $"{j.FullName} — требуется сверка ({j.Error})"));
             if (untouched > 0)
                 detailsFailed.AddRange(jobs.Where(j => j.State is "" or "skipped")
                                            .Select(j => $"{j.FullName} — не обработан ({endNote})"));
@@ -1501,28 +1572,28 @@ public class BotRunner
                 byRow.TryGetValue(rec.RowNum, out var rowJobs);
                 rowJobs ??= new List<ApiJob>();
 
-                bool anyOk   = rowJobs.Any(j => j.State == "ok");
-                bool anyFail = rowJobs.Any(j => j.State is "err" or "unknown" or "skipped" or "");
-                bool anyDup  = rowJobs.Any(j => j.State == "dup") || dupPhones.Any(d => d.Row == rec.RowNum);
-
-                if (anyOk) phonesOk++;
-
-                string status = anyFail ? "err" : anyDup && !anyOk ? "dup" : anyOk ? "ok" : "";
+                bool anyOk = rowJobs.Any(j => j.State == "ok");
+                bool anyFail = rowJobs.Any(j => j.State == "err");
+                bool pending = rowJobs.Any(j => j.State is "unknown" or "skipped" or "");
+                bool anyDup = rowJobs.Any(j => j.State == "dup") ||
+                    dupPhones.Contains((rec.Op, "O", rec.RowNum)) || dupPhones.Contains((rec.Mg, "M", rec.RowNum));
                 if (rec.Status != "no_site")
-                    cb.RowStatusChanged?.Invoke(rec, status);
+                    cb.RowStatusChanged?.Invoke(rec, anyFail ? "err" : pending ? "unknown" :
+                        anyOk ? "ok" : anyDup ? "skip" : "");
 
-                string color = anyFail ? "red" : anyOk ? "yellow" : "";
-                if (color == "") continue;
-
-                if (!string.IsNullOrEmpty(rec.Op))
-                    paint.Add(new GoogleSheetsService.CellPaint(rec.RowNum, 2, color));
-                if (!string.IsNullOrEmpty(rec.Mg))
-                    paint.Add(new GoogleSheetsService.CellPaint(rec.RowNum, 3,
-                        rec.Mg == rec.Op ? "pink" : color));
+                foreach (var group in rowJobs.GroupBy(j => j.Ptype))
+                {
+                    var color = CellColor(group);
+                    if (color == "") continue;
+                    if (color == "yellow") phonesOk++;
+                    paint.Add(new GoogleSheetsService.CellPaint(rec.RowNum, group.Key == "O" ? 2 : 3, color));
+                    if (group.Key == "O" && rec.Op == rec.Mg)
+                        paint.Add(new GoogleSheetsService.CellPaint(rec.RowNum, 3, "pink"));
+                }
             }
 
             // ── Раскраска Google Таблицы — одним пакетом, с ожиданием ────
-            if (App.Sheets.CurrentSpreadsheetId != null && paint.Count > 0)
+            if (!opts.UseManualTable && App.Sheets.CurrentSpreadsheetId != null && paint.Count > 0)
             {
                 log($"🎨 Крашу {paint.Count} ячеек в Google Таблице...", LogLevel.Info);
                 int painted = await App.Sheets.ColorCellsAsync(paint, s => log("   ⚠ " + s, LogLevel.Warn));
@@ -1542,27 +1613,32 @@ public class BotRunner
             if (failed > 0)
             {
                 log($"  ❌  Не созданы:          {failed}", LogLevel.Err);
-                foreach (var d in detailsFailed.Take(20)) log($"       ❌ {d}", LogLevel.Err);
-                if (detailsFailed.Count > 20) log($"       ... и ещё {detailsFailed.Count - 20}", LogLevel.Err);
+                foreach (var d in detailsFailed.Take(Math.Min(20, failed))) log($"       ❌ {d}", LogLevel.Err);
+                if (failed > 20) log($"       ... и ещё {failed - 20}", LogLevel.Err);
             }
+            if (uncertain > 0)
+                log($"  ⏳  Требуется сверка: {uncertain}. Подробности в истории.", LogLevel.Warn);
             if (untouched > 0)
                 log($"  ⏸   Не обработано:      {untouched} ({endNote})", LogLevel.Warn);
             if (throttle is { BreakerTrips: > 0 })
                 log($"  ⛔  Сервис падал:        {throttle.BreakerTrips} раз, простой " +
                     $"{throttle.StalledSeconds / 60:00}:{throttle.StalledSeconds % 60:00}", LogLevel.Warn);
             log(SEP, LogLevel.Dim);
-            log($"🏁 ГОТОВО!  ⏱ {elapsed / 60:00}:{elapsed % 60:00}", LogLevel.Bold);
+            var summary = !completed ? "⏸ Прогон прерван" : failed > 0 ? "Завершено с ошибками" : "✅ Готово";
+            log($"{summary}  ⏱ {elapsed / 60:00}:{elapsed % 60:00}", LogLevel.Bold);
             log(SEP, LogLevel.Dim);
 
-            if (!completed && untouched > 0)
+            if (!completed && res.ResumeEnabled && journal?.CanResume == true)
                 log("↩ Прогон не доведён до конца. При следующем запуске предложу продолжить с этого места.",
                     LogLevel.Warn);
 
             cb.StatsChanged?.Invoke(created, statsSkipped, failed);
-            cb.ProgressChanged?.Invoke(jobs.Count, Math.Max(1, jobs.Count));
+            int all = created + statsSkipped + failed + untouched + uncertain;
+            cb.ProgressChanged?.Invoke(all - untouched - uncertain, Math.Max(1, all));
             cb.StatusTextChanged?.Invoke(
-                $"{(completed ? "✅ Готово!" : "⏹ Прервано.")} Создано {created}, пропущено {statsSkipped}, " +
-                $"ошибок {failed}  ⏱ {elapsed / 60:00}:{elapsed % 60:00}");
+                $"{summary}. Создано {created}, пропущено {statsSkipped}, ошибок {failed}" +
+                (uncertain + untouched > 0 ? $", осталось {uncertain + untouched}" : "") +
+                $"  ⏱ {elapsed / 60:00}:{elapsed % 60:00}");
 
             // ── История ──────────────────────────────────────────────────
             App.History.Add(new SessionHistory
@@ -1572,17 +1648,24 @@ public class BotRunner
                 Mode           = completed ? "🚀 API" : "🚀 API (прервано)",
                 Created        = created,
                 Skipped        = statsSkipped,
-                Errors         = failed + untouched,
+                Errors         = failed + untouched + uncertain,
                 ElapsedSeconds = elapsed,
-                Details        = BuildDetailsReport(opts, created, statsSkipped, failed + untouched,
+                Details        = BuildDetailsReport(opts, created, statsSkipped, failed + untouched + uncertain,
                                                     phonesOk, dupPhones.Count,
                                                     detailsCreated, detailsSkipped, detailsFailed,
                                                     elapsed),
             });
 
-            if (failed > 0 || untouched > 0) App.Sound.PlayError();
-            else App.Sound.PlayDone();
+            if (!ct.IsCancellationRequested && failed > 0) App.Sound.PlayError();
+            else if (completed) App.Sound.PlayDone();
         }
+    }
+
+    internal static string CellColor(IEnumerable<ApiJob> jobs)
+    {
+        if (jobs.Any(j => j.State is "unknown" or "skipped" or "")) return "";
+        if (jobs.Any(j => j.State == "err")) return "red";
+        return jobs.Any(j => j.State == "ok") ? "yellow" : "";
     }
 
     private static IEnumerable<PhoneRecord> ApplyRange(IEnumerable<PhoneRecord> records, BotRunOptions opts)

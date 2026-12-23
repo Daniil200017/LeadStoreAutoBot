@@ -378,7 +378,7 @@ public class SeleniumService : IDisposable
     /// используется самой формой «Работа с несколькими проектами» и не зависит
     /// от фильтров таблицы.
     /// </summary>
-    public HashSet<string> FindExistingProjectNames(string siteUrl, IEnumerable<string> projectNames)
+    public HashSet<string> FindExistingProjectNames(string siteUrl, IEnumerable<string> projectNames, CancellationToken ct = default)
     {
         var requested = projectNames.Where(x => !string.IsNullOrWhiteSpace(x))
                                     .Distinct(StringComparer.Ordinal).ToArray();
@@ -394,6 +394,7 @@ public class SeleniumService : IDisposable
             d.Manage().Timeouts().AsynchronousJavaScript = TimeSpan.FromSeconds(30);
             foreach (var chunk in requested.Chunk(40))
             {
+                ct.ThrowIfCancellationRequested();
                 var raw = ((IJavaScriptExecutor)d).ExecuteAsyncScript(@"
 var names=arguments[0], done=arguments[arguments.length-1];
 var token='';
@@ -432,8 +433,11 @@ fetch('/admin/visit/rt-project-group-load', {
                     projects.ValueKind != System.Text.Json.JsonValueKind.Array)
                     throw new InvalidOperationException("CRM не вернула массив projects при точечной сверке.");
                 foreach (var project in projects.EnumerateArray())
-                    if (project.TryGetProperty("name", out var name) && !string.IsNullOrWhiteSpace(name.GetString()))
-                        result.Add(name.GetString()!);
+                {
+                    if (!project.TryGetProperty("name", out var name) || string.IsNullOrWhiteSpace(name.GetString()))
+                        throw new InvalidOperationException("CRM вернула проект без имени. Сверка неполная.");
+                    result.Add(name.GetString()!);
+                }
             }
         }
         finally { LeaveFrame(); }
@@ -766,7 +770,8 @@ fetch('/admin/visit/rt-project-group-load', {
             {
                 try
                 {
-                    var names = GetExistingProjectNames(siteUrl);
+                    var names = FindExistingProjectNames(siteUrl,
+                        new[] { projectName }.Concat(wantOps.Select(op => op + "_" + projectName)));
                     if (!ProjectExists(names, projectName, wantOps))
                         throw new UnconfirmedSaveException("Сохранение не подтверждено списком проектов; повтор отключён. " + verifyError.Message);
                     Log?.Invoke("   ✓ Сохранение подтверждено обновлённым списком CRM.", LogLevel.Dim);

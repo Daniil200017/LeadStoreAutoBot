@@ -24,6 +24,11 @@ public sealed class FlakyApiSimulator : IProjectApi
     /// <summary>Что «сервер» реально создал — эталон для проверки.</summary>
     public ConcurrentDictionary<string, byte> Created { get; } = new();
 
+    public int DuplicateCount;
+    private void Store(string name)
+    {
+        if (!Created.TryAdd(name, 1)) Interlocked.Increment(ref DuplicateCount);
+    }
     public int CallCount;
     public int TimeoutCount;
     public int ErrorCount;
@@ -78,14 +83,14 @@ public sealed class FlakyApiSimulator : IProjectApi
         if (IsDown)
         {
             Interlocked.Increment(ref ErrorCount);
-            return ApiCallResult.Retry("HTTP 502 (симулятор: сервис лежит)");
+            return ApiCallResult.Timeout("HTTP 502 (симулятор: сервис лежит)");
         }
 
         if (Next() < PGoDown)
         {
             lock (_sync) { _downUntil = DateTime.UtcNow.AddSeconds(DownSeconds); DownWindows++; }
             Interlocked.Increment(ref ErrorCount);
-            return ApiCallResult.Retry("HTTP 502 (симулятор: сервис только что лёг)");
+            return ApiCallResult.Timeout("HTTP 502 (симулятор: сервис только что лёг)");
         }
 
         if (Next() < PTimeout)
@@ -94,20 +99,20 @@ public sealed class FlakyApiSimulator : IProjectApi
             // Зависший запрос СТОИТ ВРЕМЕНИ — именно поэтому короткий таймаут выгоднее длинного.
             await Task.Delay(Math.Max(50, timeoutSec * 1000 / Math.Max(1, TimeoutCompression)), ct);
             // Половина таймаутов — запрос всё-таки дошёл и проект создан.
-            if (Next() < PTimeoutStillCreates) Created.TryAdd(name, 1);
+            if (Next() < PTimeoutStillCreates) Store(name);
             return ApiCallResult.Timeout($"таймаут {timeoutSec} c (симулятор)");
         }
 
         if (Next() < PServerError)
         {
             Interlocked.Increment(ref ErrorCount);
-            return ApiCallResult.Retry("HTTP 503 (симулятор)");
+            return ApiCallResult.Timeout("HTTP 503 (симулятор)");
         }
 
         if (Next() < PReject)
             return ApiCallResult.Reject("симулятор: некорректные данные проекта");
 
-        Created.TryAdd(name, 1);
+        Store(name);
         return ApiCallResult.Ok(null);
     }
 
